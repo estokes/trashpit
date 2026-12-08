@@ -1,3 +1,6 @@
+[workspace]
+members = ["trashpit-derive"]
+
 [package]
 name = "trashpit"
 version = "0.1.0"
@@ -6,7 +9,8 @@ license = "MIT OR Apache-2.0"
 description = "Thread-safe cycle-collecting reference-counted pointers with cooperative locks"
 
 [features]
-default = []
+default = ["derive"]
+derive = ["dep:trashpit-derive"]
 arcstr = ["dep:arcstr"]
 arrayvec = ["dep:arrayvec"]
 bytes = ["dep:bytes"]
@@ -20,6 +24,7 @@ arrayvec = { version = "0.7", optional = true }
 bytes = { version = "1", optional = true }
 compact_str = { version = "0.9", optional = true }
 smallvec = { version = "1", optional = true }
+trashpit-derive = { version = "0.1.0", path = "trashpit-derive", optional = true }
 
 [target.'cfg(not(loom))'.dependencies]
 parking_lot = "0.13"

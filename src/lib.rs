@@ -33,3 +33,95 @@ pub use lock::{
 };
 pub use thin::{GcSlice, HeaderSlice, ThinGc, WeakThinGc};
 pub use trace::{Trace, TraceAbort, TraceResult};
+#[cfg(feature = "derive")]
+pub use trashpit_derive::Trace;
+
+#[cfg(all(doctest, feature = "derive"))]
+mod derive_compile_fail_tests {
+    /// Non-`Trace` field is rejected:
+    ///
+    /// ```compile_fail,E0277
+    /// use std::sync::Mutex;
+    /// use trashpit::Trace;
+    ///
+    /// #[derive(Trace)]
+    /// struct Bad {
+    ///     lock: Mutex<u64>,
+    /// }
+    /// ```
+    ///
+    /// Uncooperative `Arc` field is rejected:
+    ///
+    /// ```compile_fail,E0277
+    /// use std::sync::Arc;
+    /// use trashpit::Trace;
+    ///
+    /// #[derive(Trace)]
+    /// struct BadArc {
+    ///     shared: Arc<u64>,
+    /// }
+    /// ```
+    ///
+    /// `#[trace(acyclic)]` still rejects non-`Trace` fields:
+    ///
+    /// ```compile_fail,E0277
+    /// use trashpit::Trace;
+    ///
+    /// struct NotTrace;
+    ///
+    /// #[derive(Trace)]
+    /// #[trace(acyclic)]
+    /// struct BadAcyclic {
+    ///     x: NotTrace,
+    /// }
+    /// ```
+    ///
+    /// Unions are rejected:
+    ///
+    /// ```compile_fail
+    /// use trashpit::Trace;
+    ///
+    /// #[derive(Trace)]
+    /// union BadUnion {
+    ///     a: u64,
+    ///     b: f64,
+    /// }
+    /// ```
+    ///
+    /// Conflicting `cyclic` and `acyclic` attributes are rejected:
+    ///
+    /// ```compile_fail
+    /// use trashpit::Trace;
+    ///
+    /// #[derive(Trace)]
+    /// #[trace(cyclic, acyclic)]
+    /// struct Conflict {
+    ///     x: u64,
+    /// }
+    /// ```
+    ///
+    /// Unknown container attribute is rejected:
+    ///
+    /// ```compile_fail
+    /// use trashpit::Trace;
+    ///
+    /// #[derive(Trace)]
+    /// #[trace(bogus)]
+    /// struct UnknownContainer {
+    ///     x: u64,
+    /// }
+    /// ```
+    ///
+    /// Container attribute on a field is rejected:
+    ///
+    /// ```compile_fail
+    /// use trashpit::Trace;
+    ///
+    /// #[derive(Trace)]
+    /// struct BadFieldAttr {
+    ///     #[trace(cyclic)]
+    ///     x: u64,
+    /// }
+    /// ```
+    struct _CompileFailDoctests;
+}
