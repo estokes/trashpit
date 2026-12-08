@@ -1,3 +1,18 @@
+// CR gemini for gemini: [test-gap/medium] Significant concurrency and safety
+// test gaps: (1) Under `#[cfg(loom)]`, `LOCAL` `LocalBuffer` is compiled out
+// and `mark_clean_local` removes from `GLOBAL_QUEUE`, so
+// `loom_get_mut_vs_drop_and_collect` exercises a `GLOBAL_QUEUE.remove` path
+// that does not exist in production (`#[cfg(not(loom))]`), while `LocalBuffer`,
+// `deliver_local_to_global`, `deliver_map_to_global`, and TLS eviction are
+// never Loom-tested. (2) `tests/loom_tests.rs` only tests `GcRwLock`; add Loom
+// models for `GcOnceLock` (`set`/`get_or_init` racing with `collect()`),
+// `GcMutex`, and `ThinGc`/`WeakThinGc`. (3) Add regression/Miri tests for
+// `HeaderSlice::length` immutability (tp-01), `WeakGc::as_ptr` concurrent with
+// drop (tp-02), `mem::forget(rwlock.read())` (tp-03), panic unwinding inside
+// `Trace::trace` and `Drop::drop` (tp-05) (tp-06) (tp-07), and `GcOnceLock`
+// resurrection after `Clear` (tp-08). (tp-18)
+// 2026-12-08 claude: The larger gap: neither write barrier is tested at all,
+// see (tc-03) in tests/loom_barriers.rs.
 #![cfg(loom)]
 
 use loom::{
@@ -398,5 +413,30 @@ fn loom_two_concurrent_collectors_await_phase3() {
         collect();
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         t2.join().unwrap();
+    });
+}
+
+/// Self-cycle with two external handles `h1` and `h2`: `h1` drops first (setting
+/// `DIRTY = 1`), then `h2` drops concurrently while `collect()` runs. Regardless of
+/// whether `h2` observes `DIRTY = 1` before Step 1 clears it or `DIRTY = 0` after,
+/// a subsequent `collect()` MUST reclaim the cycle (zero leaks).
+#[test]
+fn loom_dirty_bit_concurrent_drop_no_leak() {
+    bounded(2, || {
+        let drops = StdArc::new(AtomicUsize::new(0));
+        let h1 = Node::new(drops.clone());
+        *h1.next.write() = Some(h1.clone());
+        let h2 = h1.clone();
+        drop(h1); // sets DIRTY = 1 and enqueues
+
+        let t2 = thread::spawn(move || {
+            drop(h2);
+        });
+
+        collect();
+        t2.join().unwrap();
+
+        collect();
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
     });
 }

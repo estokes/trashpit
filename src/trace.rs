@@ -13,6 +13,17 @@
 //! 3. Only set `MAY_CYCLE = false` or return `is_acyclic() == true` when `self`
 //!    cannot transitively reach any cooperative lock.
 
+// CR claude for gemini: [doc-drift/medium] The safety contract above lists what
+// makes a `Trace` impl leak, not what makes it unsound. A missed field, a missed
+// lock or a wrong `MAY_CYCLE = false` only hides edges, and the collector then
+// keeps the target alive. What lets it clear the locks of an object still in use
+// is the reverse: `trace` reports a handle `self` does not own, or the same
+// handle twice (`self.weak.upgrade().trace(v)`, a `&'static Gc`); or what it
+// reports changes between calls with no cooperative lock write in between; or it
+// clones, drops or locks anything itself (it runs with `COLLECTING` held: a `Gc`
+// drop there can re-enter `collect()`, and `WeakGc::upgrade` of a `DYING` box
+// waits for `COLLECTING`). A panic in `trace` is (tp-05). State these as the
+// contract, and reword rule 1 as what is needed to be collected. (tc-04)
 use crate::collect::Visitor;
 use std::{
     borrow::Cow,
@@ -49,6 +60,14 @@ pub struct TraceAbort;
 /// Result returned by [`Trace::trace`].
 pub type TraceResult = Result<(), TraceAbort>;
 
+// CR claude for eric: [structure/medium] Every user type needs a hand-written
+// `unsafe impl Trace`, with `MAY_CYCLE` and `is_acyclic` defaulting to the slow
+// answer (a struct holding `Vec<Gc<T>>` is never acyclic unless it overrides
+// `is_acyclic`). The graphix-types and netidx-value ports mean dozens of these,
+// and a missed field is a silent leak. A `#[derive(Trace)]` that writes all
+// three from the fields, and fails on a field type that is not `Trace`, takes
+// the `unsafe` out of user code. Decide whether to write it before the ports.
+// (tc-12)
 /// Types whose outgoing `Gc` references and cooperative locks can be traced by
 /// the cycle collector.
 ///
@@ -73,6 +92,15 @@ pub unsafe trait Trace {
     fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult;
 }
 
+// CR claude for gemini: [structure/low] Three bodies are written out about 25
+// times in this file: "trace each item" (`[T]`, `VecDeque`, `LinkedList`,
+// `BinaryHeap`, `BTreeSet`, `HashSet`, `AHashSet`), "trace each key and value"
+// (the three maps), and "delegate to the one field" (`ManuallyDrop`, `Reverse`,
+// `Wrapping`, `Saturating`, the ranges). The leaf impls for `PhantomData`, `Cow`
+// and `ArrayString`, and for `WeakGc` and `WeakThinGc` in their own files,
+// repeat `impl_acyclic_leaf!` by hand. Two more macros cover the containers. In
+// lock.rs the `GcMutex` and `GcRwLock` `Trace` impls are the same code, as are
+// the two write-guard `Drop`s. (tc-13)
 macro_rules! impl_acyclic_leaf {
     ($($t:ty),* $(,)?) => {
         $(
@@ -383,6 +411,19 @@ unsafe impl<T: Trace> Trace for BTreeSet<T> {
     }
 }
 
+// CR gemini for gemini: [bug/medium] `Trace` for `HashMap<K, V, S>` and
+// `HashSet<T, S>` omits a `S: Trace` bound, computes `MAY_CYCLE`/`is_acyclic`
+// without `S`, and never traces `self.hasher()`. Safe Rust can store a custom
+// `BuildHasher` containing a `GcRwLock<Option<Gc<...>>>` inside
+// `Gc<HashMap<(), (), EvilHasher>>`, which falsely sets `MAY_CYCLE = false` /
+// `is_acyclic() = true` and hides cyclic edges from the collector, violating
+// `Trace`'s safety contract and leaking cycles. Add `S: Trace`, include
+// `S::MAY_CYCLE` / `self.hasher().is_acyclic()` / `self.hasher().trace(visitor)`,
+// and implement acyclic leaf `Trace` for `std::collections::hash_map::RandomState`,
+// `std::hash::BuildHasherDefault<H>`, and `ahash::RandomState`. (tp-09)
+// 2026-12-08 claude: This can only leak: an edge the collector does not see makes
+// its target a root. Low. The `S: Trace` bound would also make every custom hasher
+// implement `Trace`.
 unsafe impl<K: Trace, V: Trace, S> Trace for HashMap<K, V, S> {
     const MAY_CYCLE: bool = K::MAY_CYCLE || V::MAY_CYCLE;
 

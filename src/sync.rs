@@ -15,18 +15,22 @@ pub(crate) use loom::thread::yield_now;
 #[cfg(not(loom))]
 #[inline]
 pub(crate) fn fetch_max_u64(a: &AtomicU64, val: u64, order: Ordering) -> u64 {
+    let cur = a.load(Ordering::Acquire);
+    if cur >= val {
+        return cur;
+    }
     a.fetch_max(val, order)
 }
 
 #[cfg(loom)]
 #[inline]
 pub(crate) fn fetch_max_u64(a: &AtomicU64, val: u64, order: Ordering) -> u64 {
-    let mut cur = a.load(Ordering::Relaxed);
+    let mut cur = a.load(Ordering::Acquire);
     loop {
         if cur >= val {
             return cur;
         }
-        match a.compare_exchange_weak(cur, val, order, Ordering::Relaxed) {
+        match a.compare_exchange_weak(cur, val, order, Ordering::Acquire) {
             Ok(prev) => return prev,
             Err(next) => cur = next,
         }

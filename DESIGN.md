@@ -41,6 +41,8 @@ Four subtle `immutable-chunkmap` requirements:
 
 ---
 
+<!-- CR gemini for gemini: [doc-drift/low] `DESIGN.md` has drifted from the implementation in several places: `Gc`/`WeakGc` do not support `?Sized` and bound `Send + Sync` on `Gc::new` rather than the struct; Section 1.2 cites `Result<(), ()>` instead of `TraceResult`; Section 4 lists `Vec<Box<dyn Send>>` instead of `Vec<Box<dyn Any>>`, `fence(Acquire)` instead of `counts.load(Acquire)` in acyclic teardown, and omits `PHASE3_ACTIVE`/`PHASE3_CV` synchronization (see (tp-04)). Sync `DESIGN.md` with the code. (tp-17) -->
+<!-- 2026-12-08 claude: Also stale: the §3.1 bit table (strong is 27 bits and aborts at 2^26, weak is 27..49, in_drop 49..59, DIRTY is bit 59), and §4 step 1 does not say that other threads' buffers are not drained (tp-19). -->
 ## 2. Public API Surface
 
 ```rust

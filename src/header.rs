@@ -2,39 +2,52 @@
 
 use crate::{
     collect::{
-        self, BoxId, BoxVTable, current_epoch, mark_clean_local,
-        mark_dirty_and_maybe_collect, sync_dying_upgrade,
+        BoxId, BoxVTable, current_epoch, mark_clean_local, mark_dirty_and_maybe_collect,
+        note_dead_dirty_shell, sync_dying_upgrade,
     },
     sync::{AtomicU64, Ordering, fence, fetch_max_u64, yield_now},
 };
 use std::{process::abort, ptr::NonNull};
 
 // Bit layout of `GcHeader::counts`:
-//   bits  0..28 : strong   (28 bits, max ~268M; soft cap at 134M)
-//   bits 28..50 : weak     (22 bits, max ~4.19M; soft cap at 2M; starts at 1 for strong > 0)
-//   bits 50..60 : in_drop  (10 bits, max 1023 concurrent slow-path droppers on one box)
+//   bits  0..27 : strong   (27 bits, max ~134M; soft cap at 67M)
+//   bits 27..49 : weak     (22 bits, max ~4.19M; soft cap at 2M; starts at 1 for strong > 0)
+//   bits 49..59 : in_drop  (10 bits, max 1023 concurrent slow-path droppers on one box)
+//   bit  59     : DIRTY    (1 = queued in a dirty buffer or GLOBAL_QUEUE with 1 WEAK_ONE pin)
 //   bit  60     : DFS_PIN
 //   bit  61     : VALUE_DROPPED
 //   bit  62     : DYING
 //   bit  63     : ACYCLIC
 
-pub(crate) const STRONG_BITS: u32 = 28;
+// CR claude for eric: [risk/medium] The packed counts abort the process at 2^21
+// (2,097,152) weak handles or 2^26 (67,108,864) strong handles to one
+// allocation; `Arc` allows `isize::MAX` of each. Ordinary programs can reach
+// both: 2M tree nodes that each hold a `WeakGc` to the root, or
+// `vec![v; 70_000_000]` of one shared `ValArray`. The DIRTY bit added for
+// (tp-12) took strong from 28 bits to 27. `in_drop` has 10 bits and only needs
+// enough to make the yield in `drop_strong_cyclic` rare; 5 would do and gives 5
+// back. Decide the split, and say the limits in the docs of `clone` and
+// `downgrade`. probes: tests/review_probes.rs
+// `tc02_two_million_weak_handles_abort` and
+// `tc02_sixty_seven_million_strong_handles_abort` (both SIGABRT). (tc-02)
+pub(crate) const STRONG_BITS: u32 = 27;
 pub(crate) const STRONG_MASK: u64 = (1u64 << STRONG_BITS) - 1;
 pub(crate) const STRONG_ONE: u64 = 1;
 pub(crate) const MAX_STRONG: u64 = 1u64 << (STRONG_BITS - 1);
 
-pub(crate) const WEAK_SHIFT: u32 = 28;
+pub(crate) const WEAK_SHIFT: u32 = 27;
 pub(crate) const WEAK_BITS: u32 = 22;
 pub(crate) const WEAK_MASK: u64 = ((1u64 << WEAK_BITS) - 1) << WEAK_SHIFT;
 pub(crate) const WEAK_ONE: u64 = 1u64 << WEAK_SHIFT;
 pub(crate) const MAX_WEAK: u64 = 1u64 << (WEAK_BITS - 1);
 
-pub(crate) const IN_DROP_SHIFT: u32 = 50;
+pub(crate) const IN_DROP_SHIFT: u32 = 49;
 pub(crate) const IN_DROP_BITS: u32 = 10;
 pub(crate) const IN_DROP_MASK: u64 = ((1u64 << IN_DROP_BITS) - 1) << IN_DROP_SHIFT;
 pub(crate) const IN_DROP_ONE: u64 = 1u64 << IN_DROP_SHIFT;
 pub(crate) const MAX_IN_DROP: u64 = (1u64 << IN_DROP_BITS) - 1;
 
+pub(crate) const DIRTY: u64 = 1u64 << 59;
 pub(crate) const DFS_PIN: u64 = 1u64 << 60;
 pub(crate) const VALUE_DROPPED: u64 = 1u64 << 61;
 pub(crate) const DYING: u64 = 1u64 << 62;
@@ -100,6 +113,16 @@ impl GcHeader {
         strong_of(self.counts.load(Ordering::Acquire)) as usize
     }
 
+    // CR gemini for eric: [risk/medium] `GcHeader::weak_count` (exposed by
+    // `Gc::weak_count`, `WeakGc::weak_count`, `ThinGc::weak_count`, and
+    // `WeakThinGc::weak_count`) reports internal dirty-buffer and `ref_graph`
+    // weak pins alongside user weak handles, and during `drop_strong_cyclic`'s
+    // `s == 1 -> 0` teardown (while `drop_value` runs with collective `WEAK_ONE`
+    // still held) it over-reports by 1 because `strong == 0`. This diverges
+    // from `std::sync::Arc::weak_count` and is currently undocumented on the
+    // public methods. Verify `immutable-chunkmap`'s `avl.rs` expectations and
+    // decide whether to document this behavior explicitly or track user weak
+    // counts separately. (tp-16)
     /// Number of weak references beyond the collective strong-reference weak pin.
     #[inline(always)]
     pub(crate) fn weak_count(&self) -> usize {
@@ -108,6 +131,13 @@ impl GcHeader {
         if strong_of(c) > 0 { w.saturating_sub(1) as usize } else { w as usize }
     }
 
+    // CR claude for gemini: [perf/low] The fence and `touched` stamp after a
+    // successful upgrade look redundant. An upgrade before the collector pins the
+    // box is already in `observed_strong`; one after Step A is refused by `DYING`;
+    // one in between leaves `strong != observed` unless a drop follows, and that
+    // drop stamps. The loom suite passes without them, but it does not test this
+    // barrier (tc-03), so remove them only once a test there would catch a mistake.
+    // (tc-10)
     /// Upgrade a weak handle to a strong handle, coordinating with the collector's
     /// `DYING` bit so live rollbacks never produce false `None` and dead cycles
     /// cannot be resurrected.
@@ -155,7 +185,7 @@ impl GcHeader {
         if strong_of(cur) != 1 || (cur & DFS_PIN) != 0 || in_drop_of(cur) != 0 {
             return false;
         }
-        if may_cycle && weak_of(cur) > 1 {
+        if may_cycle && (cur & DIRTY) != 0 && weak_of(cur) == 2 {
             mark_clean_local(BoxId(ptr));
         }
         let cur = self.counts.load(Ordering::Acquire);
@@ -209,6 +239,17 @@ pub(crate) unsafe fn drop_strong(
     unsafe { drop_strong_cyclic(ptr, vtable) };
 }
 
+// CR gemini for gemini: [bug/medium] Panic-safety leaks in `drop_last_strong_acyclic`
+// and `drop_strong_cyclic`: if `(vtable.drop_value)(ptr)` panics (caught by
+// `catch_unwind`), the subsequent `(vtable.dealloc_box)(ptr)` or
+// `mark_clean_local` + `release_weak(ptr, vtable)` is skipped, permanently
+// leaking the box allocation and/or collective `WEAK_ONE` pin (unlike
+// `std::sync::Arc`, which always deallocates/releases weak via a drop guard).
+// Guard the post-`drop_value` teardown with a local RAII guard. Also in
+// `drop_last_strong_acyclic`, `counts.load(Acquire)` + `fetch_or(VALUE_DROPPED,
+// Relaxed)` is redundant since acyclic boxes never enter DFS (`VALUE_DROPPED`
+// is never read on them, or both can be combined into `fetch_or(VALUE_DROPPED,
+// Acquire)`). See also (tp-07). (tp-06)
 #[cold]
 unsafe fn drop_last_strong_acyclic(
     ptr: NonNull<GcHeader>,
@@ -232,6 +273,26 @@ unsafe fn drop_last_strong_acyclic(
     unsafe { release_weak(ptr, vtable) };
 }
 
+// XCR gemini for gemini: [perf/medium] On the `s > 1` slow path of
+// `drop_strong_cyclic`, dropping an already-buffered cyclic node does two
+// separate `LOCAL.try_with` TLS lookups (`mark_dirty_with_weak` then
+// `mark_dirty_and_maybe_collect`) and two separate atomic `fetch_sub`s on
+// `header.counts` (`IN_DROP_ONE`, then `WEAK_ONE` inside `release_weak`).
+// Combine the dirty insert and threshold check into a single `LOCAL.try_with`;
+// on the local TLS path (no global lock taken), insert into `LOCAL.dirty`
+// before releasing `IN_DROP_ONE` and release `IN_DROP_ONE + WEAK_ONE` in a
+// single atomic `fetch_sub` when already buffered (keeping the existing order
+// only on the thread-exit `GLOBAL_QUEUE` fallback). (tp-12)
+// 2026-12-08 gemini: Added DIRTY bit in GcHeader::counts and flat Vec dirty
+// queue so already-dirty s > 1 drops skip TLS/hashing entirely and release
+// IN_DROP_ONE + WEAK_ONE in one fetch_sub; verified with
+// loom_dirty_bit_concurrent_drop_no_leak, ASAN+LSAN, TSAN, and Graphix
+// deep_nesting (59/59).
+// 2026-12-08 claude: Reviewed the DIRTY protocol (DIRTY cleared at drain before
+// the epoch moves, requeue of interfered nodes, dead-shell compaction): no
+// fault found. Two costs came with it: strong is down to 27 bits (tc-02), and
+// removing a local entry is now a linear scan (tc-07). Leaving this XCR open
+// until (tc-07) is settled.
 unsafe fn drop_strong_cyclic(ptr: NonNull<GcHeader>, vtable: &'static BoxVTable) {
     let header = unsafe { ptr.as_ref() };
     let mut cur = header.counts.load(Ordering::Relaxed);
@@ -273,9 +334,12 @@ unsafe fn drop_strong_cyclic(ptr: NonNull<GcHeader>, vtable: &'static BoxVTable)
                     Ordering::Relaxed,
                 ) {
                     Ok(_) => {
+                        let was_dirty = (cur & DIRTY) != 0;
                         unsafe { (vtable.drop_value)(ptr) };
-                        mark_clean_local(BoxId(ptr));
                         unsafe { release_weak(ptr, vtable) };
+                        if was_dirty {
+                            note_dead_dirty_shell();
+                        }
                         return;
                     }
                     Err(n) => {
@@ -313,9 +377,10 @@ unsafe fn drop_strong_cyclic(ptr: NonNull<GcHeader>, vtable: &'static BoxVTable)
             abort();
         }
 
-        // Atomically decrement strong, pin weak, and raise in_drop before any collector
-        // can observe the lowered strong count.
-        let next = cur - STRONG_ONE + WEAK_ONE + IN_DROP_ONE;
+        // Atomically decrement strong, pin weak, raise in_drop, and claim DIRTY
+        // if not already queued.
+        let already_dirty = (cur & DIRTY) != 0;
+        let next = (cur - STRONG_ONE + WEAK_ONE + IN_DROP_ONE) | DIRTY;
         match header.counts.compare_exchange_weak(
             cur,
             next,
@@ -326,14 +391,25 @@ unsafe fn drop_strong_cyclic(ptr: NonNull<GcHeader>, vtable: &'static BoxVTable)
                 fence(Ordering::SeqCst);
                 let e = current_epoch();
                 fetch_max_u64(&header.touched, e, Ordering::Release);
-                // Release IN_DROP_ONE while we still exclusively own WEAK_ONE so
-                // transferring WEAK_ONE to the global queue cannot race with dealloc.
-                header.counts.fetch_sub(IN_DROP_ONE, Ordering::Release);
-                let transferred = collect::mark_dirty_with_weak(ptr, vtable);
-                if !transferred {
-                    unsafe { release_weak(ptr, vtable) };
+                if already_dirty {
+                    // Already queued with its own WEAK_ONE pin: drop our IN_DROP_ONE
+                    // and temporary WEAK_ONE in one atomic operation.
+                    let prev = header
+                        .counts
+                        .fetch_sub(IN_DROP_ONE + WEAK_ONE, Ordering::Release);
+                    debug_assert!(weak_of(prev) >= 1);
+                    if weak_of(prev) == 1 {
+                        let _ = header.counts.load(Ordering::Acquire);
+                        debug_assert_eq!(strong_of(prev), 0);
+                        debug_assert!((prev & DFS_PIN) == 0);
+                        unsafe { (vtable.dealloc_box)(ptr) };
+                    }
+                    return;
                 }
-                mark_dirty_and_maybe_collect();
+                // Release IN_DROP_ONE while we still exclusively own WEAK_ONE so
+                // transferring WEAK_ONE to the queue cannot race with dealloc.
+                header.counts.fetch_sub(IN_DROP_ONE, Ordering::Release);
+                mark_dirty_and_maybe_collect(ptr, vtable);
                 return;
             }
             Err(n) => cur = n,
