@@ -288,6 +288,7 @@ impl LocalBuffer {
 
 #[cfg(not(loom))]
 struct SharedLocalBuffer {
+    last_push_epoch: AtomicU64,
     buf: Mutex<LocalBuffer>,
 }
 
@@ -299,8 +300,10 @@ struct ThreadLocalHandle {
 #[cfg(not(loom))]
 impl ThreadLocalHandle {
     fn new() -> Self {
-        let shared =
-            StdArc::new(SharedLocalBuffer { buf: Mutex::new(LocalBuffer::new()) });
+        let shared = StdArc::new(SharedLocalBuffer {
+            last_push_epoch: AtomicU64::new(current_epoch()),
+            buf: Mutex::new(LocalBuffer::new()),
+        });
         let mut all = ALL_BUFFERS.lock();
         if all.len() == all.capacity() {
             all.retain(|w| w.strong_count() > 0);
@@ -380,12 +383,24 @@ fn deliver_to_global(entries: Queue) {
 }
 
 #[cfg(not(loom))]
-fn drain_all_local_buffers(out: &mut Queue) {
+fn drain_local_buffers(out: &mut Queue, auto: bool) {
+    let cur_epoch = COLLECT_EPOCH.load(Ordering::Relaxed);
+    let self_ptr =
+        if auto { LOCAL.try_with(|h| StdArc::as_ptr(&h.shared)).ok() } else { None };
     let mut all = ALL_BUFFERS.lock();
     all.retain(|weak| {
         let Some(shared) = weak.upgrade() else {
             return false;
         };
+        if auto {
+            let is_self = self_ptr.is_some_and(|p| p == StdArc::as_ptr(&shared));
+            if !is_self
+                && shared.last_push_epoch.load(Ordering::Relaxed).saturating_add(1)
+                    >= cur_epoch
+            {
+                return true;
+            }
+        }
         let mut buf = shared.buf.lock();
         buf.drops = 0;
         buf.dead_shells = 0;
@@ -434,6 +449,7 @@ pub(crate) fn mark_dirty_and_maybe_collect(
         let mut should_collect = false;
         let queued = LOCAL
             .try_with(|handle| {
+                handle.shared.last_push_epoch.store(current_epoch(), Ordering::Relaxed);
                 let mut buf = handle.shared.buf.lock();
                 buf.dirty.push((id, vtable));
                 buf.drops = buf.drops.saturating_add(1);
@@ -788,7 +804,7 @@ fn collect_inner(auto: bool) {
         scratch.clear_and_cap();
 
         #[cfg(not(loom))]
-        drain_all_local_buffers(&mut scratch.to_collect);
+        drain_local_buffers(&mut scratch.to_collect, auto);
         {
             let mut global = GLOBAL_QUEUE.lock();
             if !global.is_empty() {
