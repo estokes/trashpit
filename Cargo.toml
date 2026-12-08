@@ -22,7 +22,7 @@ compact_str = { version = "0.9", optional = true }
 smallvec = { version = "1", optional = true }
 
 [target.'cfg(not(loom))'.dependencies]
-parking_lot = "0.12"
+parking_lot = "0.13"
 
 [target.'cfg(loom)'.dependencies]
 loom = "0.7"
