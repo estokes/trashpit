@@ -5,7 +5,7 @@ use crate::{
         BoxId, BoxVTable, current_epoch, mark_clean_local, mark_dirty_and_maybe_collect,
         note_dead_dirty_shell, sync_dying_upgrade,
     },
-    sync::{AtomicU64, Ordering, fence, fetch_max_u64, yield_now},
+    sync::{AtomicU64, Ordering, fetch_max_u64, yield_now},
 };
 use std::{process::abort, ptr::NonNull};
 
@@ -370,17 +370,19 @@ unsafe fn drop_strong_cyclic(ptr: NonNull<GcHeader>, vtable: &'static BoxVTable)
         }
 
         // Atomically decrement strong, pin weak, raise in_drop, and claim DIRTY
-        // if not already queued.
+        // if not already queued. `AcqRel` synchronizes with `pin_for_dfs`'s
+        // `AcqRel` CAS (every write to `counts` is an atomic RMW, preserving its
+        // C++20 release sequence) so `current_epoch()` below observes the new
+        // collection epoch without any `SeqCst` fence.
         let already_dirty = (cur & DIRTY) != 0;
         let next = (cur - STRONG_ONE + WEAK_ONE + IN_DROP_ONE) | DIRTY;
         match header.counts.compare_exchange_weak(
             cur,
             next,
-            Ordering::Release,
+            Ordering::AcqRel,
             Ordering::Relaxed,
         ) {
             Ok(_) => {
-                fence(Ordering::SeqCst);
                 let e = current_epoch();
                 fetch_max_u64(&header.touched, e, Ordering::Release);
                 if already_dirty {

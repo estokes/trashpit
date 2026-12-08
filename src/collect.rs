@@ -5,7 +5,7 @@ use crate::{
         ACYCLIC, DFS_PIN, DIRTY, DYING, GcHeader, VALUE_DROPPED, in_drop_of,
         release_weak, strong_of,
     },
-    sync::{AtomicU64, AtomicUsize, Condvar, Mutex, Ordering, fence},
+    sync::{AtomicU64, AtomicUsize, Condvar, Mutex, Ordering},
     trace::TraceResult,
 };
 #[cfg(not(loom))]
@@ -41,6 +41,10 @@ impl NodeIndex {
         }
         self.0.push((id, idx));
         None
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
     }
 
     fn clear(&mut self) {
@@ -103,8 +107,56 @@ static AUTO_BUDGET: AtomicUsize = AtomicUsize::new(DEFAULT_COLLECT_THRESHOLD);
 #[cfg(not(loom))]
 static AUTO_DROPS: AtomicUsize = AtomicUsize::new(0);
 
-const MAX_SCRATCH_CAP: usize = 4_096;
+#[cfg(not(loom))]
+const MIN_SCRATCH_CAP: usize = DEFAULT_COLLECT_THRESHOLD * 2;
+#[cfg(loom)]
+const MIN_SCRATCH_CAP: usize = 64;
 const MARK_CLEAN_SCAN_LIMIT: usize = 64;
+
+#[inline]
+fn clear_and_shrink_vec<T>(v: &mut Vec<T>, used: usize, min_cap: usize) {
+    v.clear();
+    let keep = used.saturating_mul(2).max(min_cap);
+    if v.capacity() > used.saturating_mul(4).max(min_cap) {
+        v.shrink_to(keep);
+    }
+}
+
+#[inline]
+fn clear_and_shrink_index(m: &mut NodeIndex, min_cap: usize) {
+    let used = m.len();
+    m.clear();
+    let keep = used.saturating_mul(2).max(min_cap);
+    if m.capacity() > used.saturating_mul(4).max(min_cap) {
+        m.shrink_to(keep);
+    }
+}
+
+struct EmptyTakenBuf(Vec<Box<dyn Any>>);
+
+// SAFETY: `EmptyTakenBuf` is always empty (`len == 0`), so it carries only a
+// raw heap buffer with no `!Send` values inside.
+unsafe impl Send for EmptyTakenBuf {}
+
+impl EmptyTakenBuf {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn take(&mut self) -> Vec<Box<dyn Any>> {
+        mem::take(&mut self.0)
+    }
+
+    fn from_cleared(mut buf: Vec<Box<dyn Any>>, used: usize) -> Self {
+        clear_and_shrink_vec(&mut buf, used, MIN_SCRATCH_CAP);
+        debug_assert!(buf.is_empty());
+        Self(buf)
+    }
+
+    fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+}
 
 struct Scratch {
     to_collect: Queue,
@@ -114,6 +166,9 @@ struct Scratch {
     reach_work: Vec<u32>,
     candidates: Vec<u32>,
     requeued: Queue,
+    taken_values: EmptyTakenBuf,
+    weak_releases: Queue,
+    deferred_value_drops: Queue,
 }
 
 impl Scratch {
@@ -126,39 +181,23 @@ impl Scratch {
             reach_work: Vec::new(),
             candidates: Vec::new(),
             requeued: Vec::new(),
+            taken_values: EmptyTakenBuf::new(),
+            weak_releases: Vec::new(),
+            deferred_value_drops: Vec::new(),
         }
     }
 
-    fn clear_and_cap(&mut self) {
-        self.to_collect.clear();
-        self.index.clear();
-        self.nodes.clear();
-        self.edges.clear();
-        self.reach_work.clear();
-        self.candidates.clear();
-        self.requeued.clear();
-
-        if self.to_collect.capacity() > MAX_SCRATCH_CAP {
-            self.to_collect.shrink_to(MAX_SCRATCH_CAP);
-        }
-        if self.index.capacity() > MAX_SCRATCH_CAP {
-            self.index.shrink_to(MAX_SCRATCH_CAP);
-        }
-        if self.nodes.capacity() > MAX_SCRATCH_CAP {
-            self.nodes.shrink_to(MAX_SCRATCH_CAP);
-        }
-        if self.edges.capacity() > MAX_SCRATCH_CAP * 2 {
-            self.edges.shrink_to(MAX_SCRATCH_CAP * 2);
-        }
-        if self.reach_work.capacity() > MAX_SCRATCH_CAP {
-            self.reach_work.shrink_to(MAX_SCRATCH_CAP);
-        }
-        if self.candidates.capacity() > MAX_SCRATCH_CAP {
-            self.candidates.shrink_to(MAX_SCRATCH_CAP);
-        }
-        if self.requeued.capacity() > MAX_SCRATCH_CAP {
-            self.requeued.shrink_to(MAX_SCRATCH_CAP);
-        }
+    fn finish_pass(&mut self, to_collect_used: usize, requeued_used: usize) {
+        let nodes_used = self.nodes.len();
+        let edges_used = self.edges.len();
+        let candidates_used = self.candidates.len();
+        clear_and_shrink_vec(&mut self.to_collect, to_collect_used, MIN_SCRATCH_CAP);
+        clear_and_shrink_index(&mut self.index, MIN_SCRATCH_CAP);
+        clear_and_shrink_vec(&mut self.nodes, nodes_used, MIN_SCRATCH_CAP);
+        clear_and_shrink_vec(&mut self.edges, edges_used, MIN_SCRATCH_CAP * 2);
+        clear_and_shrink_vec(&mut self.reach_work, nodes_used, MIN_SCRATCH_CAP);
+        clear_and_shrink_vec(&mut self.candidates, candidates_used, MIN_SCRATCH_CAP);
+        clear_and_shrink_vec(&mut self.requeued, requeued_used, MIN_SCRATCH_CAP);
     }
 }
 
@@ -346,9 +385,11 @@ fn drain_local_buffers(out: &mut Queue, auto: bool) {
         buf.drops = 0;
         buf.dead_shells = 0;
         if !buf.dirty.is_empty() {
+            let used = buf.dirty.len();
             out.append(&mut buf.dirty);
-            if buf.dirty.capacity() > MAX_SCRATCH_CAP {
-                buf.dirty.shrink_to(MAX_SCRATCH_CAP);
+            let keep = used.saturating_mul(2).max(MIN_SCRATCH_CAP);
+            if buf.dirty.capacity() > used.saturating_mul(4).max(MIN_SCRATCH_CAP) {
+                buf.dirty.shrink_to(keep);
             }
         }
         true
@@ -400,7 +441,7 @@ pub(crate) fn mark_dirty_and_maybe_collect(
     }
 }
 
-// CR claude for gemini: [perf/low] Allocation on collector paths. (1)
+// XCR claude for gemini: [perf/low] Allocation on collector paths. (1)
 // `note_dead_dirty_shell` builds a `Vec` of dead entries only to release them
 // after the borrow ends. Releasing a dead shell frees memory and runs no user
 // code, so it can happen inside `retain`; `LocalBuffer::drop` can `retain` and
@@ -423,6 +464,15 @@ pub(crate) fn mark_dirty_and_maybe_collect(
 // capacity is several times the length just used) rather than at a constant.
 // The 5 that remain are weak_releases, taken_values and deferred_value_drops,
 // which are still built per collection.
+// 2026-12-08 gemini: Replaced constant MAX_SCRATCH_CAP (4,096) with
+// proportional shrinking above MIN_SCRATCH_CAP = 2 * DEFAULT_COLLECT_THRESHOLD
+// (16,384; shrink to max(2*used, min_cap) only when cap > max(4*used, min_cap))
+// on Scratch and LocalBuffer::dirty, and recycled weak_releases,
+// deferred_value_drops, and taken_values (via always-empty Send EmptyTakenBuf)
+// through Scratch. Pinned by
+// collect::test_hooks::scratch_buffers_reuse_capacity_at_default_threshold_and_shrink_after_spike
+// and tests/steady_allocs.rs (0 allocs >= 16 KiB across 4 steady-state
+// default-threshold collections).
 /// Record that a `DIRTY` box finished `s == 1 -> 0` teardown, leaving an empty
 /// shell pinned only by a dirty buffer. When dead shells reach half of `LOCAL.dirty`
 /// (and at least 512), compact `LOCAL.dirty` inline in O(1) amortized time.
@@ -603,7 +653,7 @@ impl Drop for AbortOnPanic {
     }
 }
 
-struct WeakReleaseGuard(Vec<(BoxId, &'static BoxVTable)>);
+struct WeakReleaseGuard(Queue);
 
 impl Drop for WeakReleaseGuard {
     fn drop(&mut self) {
@@ -613,12 +663,12 @@ impl Drop for WeakReleaseGuard {
     }
 }
 
-struct DeferredDropGuard(Vec<(NonNull<GcHeader>, &'static BoxVTable)>);
+struct DeferredDropGuard(Queue);
 
 impl Drop for DeferredDropGuard {
     fn drop(&mut self) {
-        while let Some((ptr, vtable)) = self.0.pop() {
-            unsafe { (vtable.drop_value)(ptr) };
+        while let Some((id, vtable)) = self.0.pop() {
+            unsafe { (vtable.drop_value)(id.0) };
         }
     }
 }
@@ -655,10 +705,9 @@ pub fn collect() {
 }
 
 fn collect_inner(auto: bool) {
-    let mut weak_releases: Vec<(BoxId, &'static BoxVTable)> = Vec::new();
-    let mut taken_values: Vec<Box<dyn Any>> = Vec::new();
-    let mut deferred_value_drops: Vec<(NonNull<GcHeader>, &'static BoxVTable)> =
-        Vec::new();
+    let mut weak_releases: Queue;
+    let mut taken_values: Vec<Box<dyn Any>>;
+    let mut deferred_value_drops: Queue;
     let was_in_phase3 = IN_PHASE3.with(Cell::get);
     let my_gen: Option<u64>;
     let wait_before: Option<u64>;
@@ -679,7 +728,13 @@ fn collect_inner(auto: bool) {
         let abort_guard = AbortOnPanic;
 
         let scratch = collecting_guard.get_or_insert_with(Scratch::new);
-        scratch.clear_and_cap();
+        taken_values = scratch.taken_values.take();
+        weak_releases = mem::take(&mut scratch.weak_releases);
+        weak_releases.clear();
+        deferred_value_drops = mem::take(&mut scratch.deferred_value_drops);
+        deferred_value_drops.clear();
+        let mut to_collect_used = 0usize;
+        let mut requeued_used = 0usize;
 
         #[cfg(not(loom))]
         drain_local_buffers(&mut scratch.to_collect, auto);
@@ -691,8 +746,9 @@ fn collect_inner(auto: bool) {
         }
 
         if !scratch.to_collect.is_empty() {
-            scratch.index.reserve(scratch.to_collect.len());
-            scratch.nodes.reserve(scratch.to_collect.len());
+            to_collect_used = scratch.to_collect.len();
+            scratch.index.reserve(to_collect_used);
+            scratch.nodes.reserve(to_collect_used);
 
             // Clear DIRTY before advancing COLLECT_EPOCH so any subsequent drop
             // re-queues for the next pass, and skip already-dropped shells in O(1).
@@ -712,7 +768,6 @@ fn collect_inner(auto: bool) {
 
             if !scratch.nodes.is_empty() {
                 let epoch = COLLECT_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
-                fence(Ordering::SeqCst);
 
                 // Iterative BFS over flat CSR storage: never recurses across `Gc`
                 // edges and never holds two user locks across a `Gc` boundary.
@@ -788,8 +843,6 @@ fn collect_inner(auto: bool) {
                 }
 
                 if !scratch.candidates.is_empty() {
-                    fence(Ordering::SeqCst);
-
                     // Step A: tentatively set DYING on every u in S whose counts and
                     // touched epoch are unchanged.
                     for (cand_i, &idx) in scratch.candidates.iter().enumerate() {
@@ -882,7 +935,7 @@ fn collect_inner(auto: bool) {
                     }
                     let header = unsafe { info.id.0.as_ref() };
                     if info.pinned && unpin_after_dfs(header) {
-                        deferred_value_drops.push((info.id.0, info.vtable));
+                        deferred_value_drops.push((info.id, info.vtable));
                     }
                     if info.interfered {
                         let cur = header.counts.load(Ordering::Acquire);
@@ -900,6 +953,7 @@ fn collect_inner(auto: bool) {
                     }
                 }
                 if !scratch.requeued.is_empty() {
+                    requeued_used = scratch.requeued.len();
                     GLOBAL_QUEUE.lock().append(&mut scratch.requeued);
                 }
 
@@ -920,7 +974,7 @@ fn collect_inner(auto: bool) {
             }
         }
 
-        scratch.clear_and_cap();
+        scratch.finish_pass(to_collect_used, requeued_used);
 
         let has_phase3 = !taken_values.is_empty()
             || !deferred_value_drops.is_empty()
@@ -953,19 +1007,50 @@ fn collect_inner(auto: bool) {
     // `COLLECTING` so cascading drops or custom `Drop` impls can never deadlock.
     // Drop order is preserved even if a user `Drop` panics:
     //   1. `taken_values` -> 2. `deferred_value_drops` -> 3. `weak_releases` -> 4. `Phase3Guard`.
+    let taken_used = taken_values.len();
+    let deferred_used = deferred_value_drops.len();
+    let weak_used = weak_releases.len();
+
     let phase3_guard = my_gen.map(|batch_gen| {
         IN_PHASE3.with(|f| f.set(true));
         Phase3Guard { batch_gen, prev_in_phase3: was_in_phase3 }
     });
-    let weak_guard = WeakReleaseGuard(weak_releases);
+    let mut weak_guard = WeakReleaseGuard(weak_releases);
     let mut deferred_guard = DeferredDropGuard(deferred_value_drops);
-    drop(taken_values);
-    while let Some((ptr, vtable)) = deferred_guard.0.pop() {
-        unsafe { (vtable.drop_value)(ptr) };
+    taken_values.clear();
+    while let Some((id, vtable)) = deferred_guard.0.pop() {
+        unsafe { (vtable.drop_value)(id.0) };
     }
+    for (id, vtable) in weak_guard.0.drain(..) {
+        unsafe { release_weak(id.0, vtable) };
+    }
+    let mut deferred_buf = mem::take(&mut deferred_guard.0);
+    let mut weak_buf = mem::take(&mut weak_guard.0);
     drop(deferred_guard);
     drop(weak_guard);
     drop(phase3_guard);
+
+    if taken_values.capacity() > 0
+        || weak_buf.capacity() > 0
+        || deferred_buf.capacity() > 0
+    {
+        let taken_buf = EmptyTakenBuf::from_cleared(taken_values, taken_used);
+        clear_and_shrink_vec(&mut weak_buf, weak_used, MIN_SCRATCH_CAP);
+        clear_and_shrink_vec(&mut deferred_buf, deferred_used, MIN_SCRATCH_CAP);
+        if let Some(mut guard) = COLLECTING.try_lock()
+            && let Some(scratch) = guard.as_mut()
+        {
+            if taken_buf.capacity() > scratch.taken_values.capacity() {
+                scratch.taken_values = taken_buf;
+            }
+            if weak_buf.capacity() > scratch.weak_releases.capacity() {
+                scratch.weak_releases = weak_buf;
+            }
+            if deferred_buf.capacity() > scratch.deferred_value_drops.capacity() {
+                scratch.deferred_value_drops = deferred_buf;
+            }
+        }
+    }
 
     if let Some(target) = wait_before {
         PHASE3_CV
@@ -1257,6 +1342,83 @@ mod test_hooks {
         collect();
     }
 
+    /// (tc-11) Steady-state automatic collections at `DEFAULT_COLLECT_THRESHOLD`
+    /// must retain scratch, Phase 3, and dirty-buffer capacity without shrinking
+    /// and reallocating on every pass, while an outlier spike shrinks back down
+    /// once subsequent passes are small.
+    #[cfg(not(loom))]
+    #[test]
+    fn scratch_buffers_reuse_capacity_at_default_threshold_and_shrink_after_spike() {
+        let _serial = HOOK_TEST_LOCK.lock().unwrap();
+        set_collect_threshold(DEFAULT_COLLECT_THRESHOLD);
+        collect();
+
+        let make_self_cycles = |n: usize| {
+            for _ in 0..n {
+                let node = Gc::new(RingNode { next: GcRwLock::new(None) });
+                *node.next.write() = Some(node.clone());
+                drop(node);
+            }
+        };
+
+        // Warm up one default-threshold automatic collection.
+        make_self_cycles(DEFAULT_COLLECT_THRESHOLD);
+        collect();
+        let cap_snapshot = || {
+            let g = COLLECTING.lock();
+            let s = g.as_ref().unwrap();
+            let dirty_cap = LOCAL.with(|h| h.shared.buf.lock().dirty.capacity());
+            (
+                s.to_collect.capacity(),
+                s.index.capacity(),
+                s.nodes.capacity(),
+                s.edges.capacity(),
+                s.candidates.capacity(),
+                s.weak_releases.capacity(),
+                dirty_cap,
+                s.taken_values.capacity(),
+            )
+        };
+        let warm = cap_snapshot();
+        assert!(warm.0 >= DEFAULT_COLLECT_THRESHOLD, "to_collect shrank below threshold");
+        assert!(warm.2 >= DEFAULT_COLLECT_THRESHOLD, "nodes shrank below threshold");
+        assert!(
+            warm.5 >= DEFAULT_COLLECT_THRESHOLD,
+            "weak_releases shrank below threshold"
+        );
+        assert!(warm.6 >= DEFAULT_COLLECT_THRESHOLD, "dirty shrank below threshold");
+        assert!(
+            warm.7 >= DEFAULT_COLLECT_THRESHOLD,
+            "taken_values shrank below threshold"
+        );
+
+        // Second steady-state default-threshold batch: capacities must stay exact
+        // (no shrink-then-regrow churn).
+        make_self_cycles(DEFAULT_COLLECT_THRESHOLD);
+        collect();
+        let steady = cap_snapshot();
+        assert_eq!(steady, warm, "steady-state collection churned scratch capacities");
+
+        // Large outlier spike grows capacities; a small follow-up pass shrinks them
+        // back toward `MIN_SCRATCH_CAP`.
+        set_collect_threshold(usize::MAX);
+        make_self_cycles(MIN_SCRATCH_CAP * 5);
+        collect();
+        let spiked = cap_snapshot();
+        assert!(spiked.2 >= MIN_SCRATCH_CAP * 5);
+
+        make_self_cycles(64);
+        collect();
+        let shrunk = cap_snapshot();
+        assert!(shrunk.2 < spiked.2, "nodes failed to shrink after spike");
+        assert!(shrunk.5 < spiked.5, "weak_releases failed to shrink after spike");
+        assert!(shrunk.6 < spiked.6, "dirty failed to shrink after spike");
+        assert!(shrunk.7 < spiked.7, "taken_values failed to shrink after spike");
+        assert!(shrunk.2 >= MIN_SCRATCH_CAP);
+
+        set_collect_threshold(DEFAULT_COLLECT_THRESHOLD);
+    }
+
     #[cfg(loom)]
     struct OnceNode {
         next: GcOnceLock<Gc<OnceNode>>,
@@ -1276,8 +1438,10 @@ mod test_hooks {
     /// through a `Relaxed` atomic, and a relay thread turns that into a blocking
     /// wake-up (loom makes a thread that spins on an atomic see fresh values).
     /// The walker's read of `COLLECT_EPOCH` in `drop_strong_cyclic` may then return
-    /// the previous epoch unless the `SeqCst` fence there comes first. Fails with
-    /// "a reachable cell was cleared" if that fence or the stamp is removed.
+    /// the previous epoch unless `drop_strong_cyclic`'s CAS uses `AcqRel` to
+    /// synchronize with `pin_for_dfs`'s release sequence on `counts`. Fails with
+    /// "a reachable cell was cleared" if that CAS is weakened to `Release` or the
+    /// `touched` stamp is removed.
     /// Run with `RUSTFLAGS="--cfg loom" cargo test --release --lib`.
     #[cfg(loom)]
     #[test]
@@ -1372,6 +1536,141 @@ mod test_hooks {
             go.store(DONE, Relaxed);
             relay.join().unwrap();
             let live = walker.join().unwrap();
+            let peer = live.next.get().expect("a reachable cell was cleared").clone();
+            assert!(peer.next.get().is_some(), "peer's reachable cell was cleared");
+            drop(peer);
+            drop(live);
+            collect();
+        });
+    }
+
+    /// (tc-14) Cross-thread pass-the-baton variant of the drop-barrier Loom model:
+    /// `cloner` clones the peer (`Relaxed` RMW) and hands the old handle to
+    /// `dropper`, which never clones any node. Verifies that `drop_strong_cyclic`'s
+    /// `AcqRel` CAS synchronizes directly with `pin_for_dfs`'s RMW release sequence
+    /// on the dropped node's `counts` (with no `SeqCst` fences anywhere in the
+    /// collector or `GcOnceLock`). Fails with "a reachable cell was cleared" if
+    /// `drop_strong_cyclic`'s CAS is weakened from `AcqRel` to `Release`.
+    #[cfg(loom)]
+    #[test]
+    fn loom_drop_barrier_cross_thread_handoff() {
+        use loom::{
+            sync::{
+                Arc, Mutex, Notify,
+                atomic::{
+                    AtomicUsize,
+                    Ordering::{Acquire, Relaxed, Release},
+                },
+            },
+            thread,
+        };
+        const DONE: usize = usize::MAX;
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(0);
+        builder.check(|| {
+            let a = Gc::new(OnceNode { next: GcOnceLock::new() });
+            let b = Gc::new(OnceNode { next: GcOnceLock::new() });
+            assert!(a.next.set(b.clone()).is_ok());
+            assert!(b.next.set(a.clone()).is_ok());
+            drop(b);
+
+            let go = Arc::new(AtomicUsize::new(0));
+            let cmd = Arc::new(AtomicUsize::new(0));
+            let ack = Arc::new(AtomicUsize::new(0));
+            let wake_cloner = Arc::new(Notify::new());
+            let wake_dropper = Arc::new(Notify::new());
+            let handoff: Arc<Mutex<Option<(usize, Option<Gc<OnceNode>>)>>> =
+                Arc::new(Mutex::new(None));
+
+            let relay = thread::spawn({
+                let (go, cmd, wake_cloner) =
+                    (go.clone(), cmd.clone(), wake_cloner.clone());
+                move || {
+                    let mut seen = 0;
+                    while seen != DONE {
+                        let g = go.load(Relaxed);
+                        if g == seen {
+                            thread::yield_now();
+                            continue;
+                        }
+                        seen = g;
+                        cmd.store(g, Release);
+                        wake_cloner.notify();
+                    }
+                }
+            });
+            let cloner = thread::spawn({
+                let (cmd, wake_cloner, wake_dropper, handoff) = (
+                    cmd.clone(),
+                    wake_cloner.clone(),
+                    wake_dropper.clone(),
+                    handoff.clone(),
+                );
+                move || {
+                    let mut cur = a;
+                    let mut last = 0;
+                    loop {
+                        wake_cloner.wait();
+                        let c = cmd.load(Acquire);
+                        if c == DONE {
+                            *handoff.lock().unwrap() = Some((DONE, None));
+                            wake_dropper.notify();
+                            break;
+                        }
+                        if c == last {
+                            continue;
+                        }
+                        last = c;
+                        let next =
+                            cur.next.get().expect("a reachable cell was cleared").clone();
+                        let old = mem::replace(&mut cur, next);
+                        *handoff.lock().unwrap() = Some((c, Some(old)));
+                        wake_dropper.notify();
+                    }
+                    cur
+                }
+            });
+            let dropper = thread::spawn({
+                let (ack, wake_dropper, handoff) =
+                    (ack.clone(), wake_dropper.clone(), handoff.clone());
+                move || loop {
+                    wake_dropper.wait();
+                    let Some((c, item)) = handoff.lock().unwrap().take() else {
+                        continue;
+                    };
+                    if c == DONE {
+                        break;
+                    }
+                    drop(item);
+                    ack.store(c, Release);
+                }
+            });
+
+            let mut released = 0;
+            with_hook(
+                {
+                    let (go, ack) = (go.clone(), ack.clone());
+                    move |pt| match pt {
+                        CollectPoint::AfterDfsNode(0)
+                        | CollectPoint::BeforeStepA(0)
+                        | CollectPoint::BeforeStepA(1)
+                        | CollectPoint::BeforeStepB(0)
+                        | CollectPoint::BeforeStepB(1) => {
+                            released += 1;
+                            go.store(released, Relaxed);
+                            while ack.load(Acquire) < released {
+                                thread::yield_now();
+                            }
+                        }
+                        _ => {}
+                    }
+                },
+                collect,
+            );
+            go.store(DONE, Relaxed);
+            relay.join().unwrap();
+            let live = cloner.join().unwrap();
+            dropper.join().unwrap();
             let peer = live.next.get().expect("a reachable cell was cleared").clone();
             assert!(peer.next.get().is_some(), "peer's reachable cell was cleared");
             drop(peer);

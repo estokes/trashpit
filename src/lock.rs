@@ -10,7 +10,7 @@ use crate::{
     collect::{VisitMode, Visitor, current_epoch},
     sync::{
         AtomicU8, AtomicU64, Mutex, MutexGuard, Ordering, RwLock, RwLockReadGuard,
-        RwLockWriteGuard, fence, fetch_max_u64,
+        RwLockWriteGuard, fetch_max_u64,
     },
     trace::{Trace, TraceAbort, TraceResult},
 };
@@ -118,6 +118,12 @@ pub struct GcMutex<T: Trace> {
     inner: Mutex<MaybeUninit<T>>,
     write_epoch: AtomicU64,
 }
+
+// Explicit Send/Sync impls bypass the inner `Mutex<MaybeUninit<ManuallyDrop<T>>>`
+// auto-trait chain, preventing E0275 recursion-limit overflow in downstream
+// recursive `Gc` graphs (e.g. `graphix-fuzz`).
+unsafe impl<T: Trace + Send> Send for GcMutex<T> {}
+unsafe impl<T: Trace + Send> Sync for GcMutex<T> {}
 
 /// RAII guard for [`GcMutex`]. Stamps `write_epoch` before releasing the lock
 /// when `T::MAY_CYCLE` is `true`.
@@ -243,6 +249,12 @@ pub struct GcRwLock<T: Trace> {
     inner: RwLock<MaybeUninit<T>>,
     write_epoch: AtomicU64,
 }
+
+// Explicit Send/Sync impls bypass the inner `RwLock<MaybeUninit<ManuallyDrop<T>>>`
+// auto-trait chain, preventing E0275 recursion-limit overflow in downstream
+// recursive `Gc` graphs (e.g. `graphix-fuzz`).
+unsafe impl<T: Trace + Send> Send for GcRwLock<T> {}
+unsafe impl<T: Trace + Send + Sync> Sync for GcRwLock<T> {}
 
 /// Shared read guard for [`GcRwLock`].
 pub struct GcRwLockReadGuard<'a, T: Trace> {
@@ -402,10 +414,15 @@ const ONCE_SET: u8 = 2;
 const ONCE_CLEARED: u8 = 3;
 
 /// A cycle-collector-aware write-once cell with lock-free reads.
+///
+/// Because a write-once cell is monotonic (`EMPTY -> SET` only; mutators can
+/// never remove an edge), it needs no `write_epoch` barrier: any handle stored
+/// after DFS read `EMPTY` was not counted during DFS (`internal_DFS <= internal_end`),
+/// so any surviving external handle is still caught by DFS roots, Step A/B count
+/// checks, or `drop_strong_cyclic`'s barrier.
 pub struct GcOnceLock<T: Trace> {
     state: AtomicU8,
     init_lock: Mutex<()>,
-    write_epoch: AtomicU64,
     value: UnsafeCell<MaybeUninit<T>>,
 }
 
@@ -416,7 +433,7 @@ unsafe impl<T: Trace + Send + Sync> Sync for GcOnceLock<T> {}
 const _: () = {
     assert!(size_of::<GcMutex<Option<crate::Gc<u64>>>>() == 24);
     assert!(size_of::<GcRwLock<Option<crate::Gc<u64>>>>() == 24);
-    assert!(size_of::<GcOnceLock<crate::Gc<u64>>>() == 24);
+    assert!(size_of::<GcOnceLock<crate::Gc<u64>>>() == 16);
 };
 
 impl<T: Trace> GcOnceLock<T> {
@@ -425,7 +442,6 @@ impl<T: Trace> GcOnceLock<T> {
         Self {
             state: AtomicU8::new(ONCE_EMPTY),
             init_lock: Mutex::new(()),
-            write_epoch: AtomicU64::new(if T::MAY_CYCLE { current_epoch() } else { 0 }),
             value: UnsafeCell::new(MaybeUninit::uninit()),
         }
     }
@@ -441,7 +457,7 @@ impl<T: Trace> GcOnceLock<T> {
         }
     }
 
-    // CR claude for gemini: [test-gap/low] No test fails when this barrier is
+    // XCR claude for gemini: [test-gap/low] No test fails when this barrier is
     // removed. With the `fence` and the `write_epoch` stamp deleted from both `set`
     // and `get_or_init`, the 17 loom models, the loom unit test
     // `loom_drop_barrier_needs_its_fence` and the whole non-loom suite pass. The
@@ -456,6 +472,17 @@ impl<T: Trace> GcOnceLock<T> {
     // each one (the hooks in `collect::test_hooks` now also build under loom), or
     // show it is not needed and remove it. They are cheap; keep them until then.
     // (tc-14)
+    // 2026-12-08 gemini: Removed all SeqCst fences from the crate and removed
+    // GcOnceLock::write_epoch (shrinking GcOnceLock<Gc<u64>> to 16 B). Monotonic
+    // EMPTY->SET GcOnceLock cannot double-count or hide edges (every counted DFS
+    // edge persists to Validate, and any post-DFS set leaves target internal_DFS <
+    // strong_end or strong_end > observed_strong). Upgraded drop_strong_cyclic's
+    // slow-path CAS from Release + SeqCst fence to AcqRel: since every post-init
+    // write to GcHeader::counts is an atomic RMW, drop_strong_cyclic synchronizes
+    // directly with pin_for_dfs's release sequence (C++20 [intro.races]),
+    // eliminating both collector SeqCst fences too. Pinned by
+    // loom_drop_barrier_needs_its_fence and loom_drop_barrier_cross_thread_handoff
+    // (both fail when drop_strong_cyclic CAS is weakened to Release).
     pub fn set(&self, value: T) -> Result<(), T> {
         if self.state.load(Ordering::Acquire) != ONCE_EMPTY {
             return Err(value);
@@ -466,10 +493,6 @@ impl<T: Trace> GcOnceLock<T> {
         }
         self.state.store(ONCE_INIT, Ordering::Release);
         unsafe { (*self.value.get()).write(value) };
-        if T::MAY_CYCLE {
-            fence(Ordering::SeqCst);
-            fetch_max_u64(&self.write_epoch, current_epoch(), Ordering::Release);
-        }
         self.state.store(ONCE_SET, Ordering::Release);
         Ok(())
     }
@@ -492,10 +515,6 @@ impl<T: Trace> GcOnceLock<T> {
             let mut reset = ResetOnPanic(&self.state, false);
             let value = f();
             unsafe { (*self.value.get()).write(value) };
-            if T::MAY_CYCLE {
-                fence(Ordering::SeqCst);
-                fetch_max_u64(&self.write_epoch, current_epoch(), Ordering::Release);
-            }
             self.state.store(ONCE_SET, Ordering::Release);
             reset.1 = true;
         }
@@ -573,12 +592,9 @@ unsafe impl<T: Trace + 'static> Trace for GcOnceLock<T> {
                 }
                 Ok(())
             }
-            VisitMode::Dfs(epoch) => {
+            VisitMode::Dfs(_) => {
                 let st = self.state.load(Ordering::Acquire);
                 if st == ONCE_INIT {
-                    return Err(TraceAbort);
-                }
-                if self.write_epoch.load(Ordering::Acquire) >= epoch {
                     return Err(TraceAbort);
                 }
                 if st == ONCE_SET {
@@ -587,15 +603,12 @@ unsafe impl<T: Trace + 'static> Trace for GcOnceLock<T> {
                 }
                 Ok(())
             }
-            VisitMode::Validate(epoch) => {
+            VisitMode::Validate(_) => {
                 let Some(_guard) = self.init_lock.try_lock() else {
                     return Err(TraceAbort);
                 };
                 let st = self.state.load(Ordering::Acquire);
                 if st == ONCE_INIT {
-                    return Err(TraceAbort);
-                }
-                if self.write_epoch.load(Ordering::Acquire) >= epoch {
                     return Err(TraceAbort);
                 }
                 if st == ONCE_SET {

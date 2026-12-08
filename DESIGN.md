@@ -57,7 +57,7 @@ pub struct WeakThinGc<H: Trace + 'static, T: Trace + 'static>;
 
 pub struct GcMutex<T: Trace>; // 24 B for 8-byte payloads (`Option<Gc<U>>`); `MAY_CYCLE = T::MAY_CYCLE`
 pub struct GcRwLock<T: Trace>; // 24 B for 8-byte payloads (`Option<Gc<U>>`); `MAY_CYCLE = T::MAY_CYCLE`
-pub struct GcOnceLock<T: Trace>; // 24 B for 8-byte payloads (`Gc<U>`); `MAY_CYCLE = T::MAY_CYCLE`
+pub struct GcOnceLock<T: Trace>; // 16 B for 8-byte payloads (`Gc<U>`); `MAY_CYCLE = T::MAY_CYCLE`
 
 pub fn collect();
 pub fn set_collect_threshold(drops: usize);
@@ -99,32 +99,34 @@ Bit layout of `counts: AtomicU64`:
 
 `HeaderSlice<H, T: ?Sized>` is `#[repr(C)]` (`pub header: H`, private `length: usize` with `len()`, `pub slice: T`), wrapped inside `#[repr(C)] struct ThinGcBox<H, T: ?Sized> { gc: GcHeader, data: HeaderSlice<H, T> }`. Allocation layout computes `HeaderSlice<H, [T]>` first (`pad_to_align`) and extends `Layout::new::<GcHeader>()` with it so nested alignment padding for high-alignment `H` or `T` matches Rust's `#[repr(C)]` layout identically. `ThinGc` stores the raw base pointer `NonNull<u8>` (full allocation provenance).
 
-### 3.3 Cooperative Lock Layout (24 bytes for 8-byte payloads)
+### 3.3 Cooperative Lock Layout
 
-- `GcMutex<T>` and `GcRwLock<T>` wrap `Mutex<MaybeUninit<T>>` / `RwLock<MaybeUninit<T>>` alongside `write_epoch: AtomicU64`, using bit 63 (`CLEARED_BIT`) of `write_epoch` to record cleared state without wrapping `T` in `Option<T>`.
-- `GcOnceLock<T>` stores `state: AtomicU8` (1 B), `init_lock: Mutex<()>` (1 B), `write_epoch: AtomicU64` (8 B), and `value: UnsafeCell<MaybeUninit<T>>`.
+- `GcMutex<T>` and `GcRwLock<T>` (24 B for 8-byte payloads) wrap `Mutex<MaybeUninit<T>>` / `RwLock<MaybeUninit<T>>` alongside `write_epoch: AtomicU64`, using bit 63 (`CLEARED_BIT`) of `write_epoch` to record cleared state without wrapping `T` in `Option<T>`.
+- `GcOnceLock<T>` (16 B for 8-byte payloads, identical to `std::sync::OnceLock`) stores `state: AtomicU8` (1 B), `init_lock: Mutex<()>` (1 B), and `value: UnsafeCell<MaybeUninit<T>>`. Because a write-once cell is monotonic (`EMPTY -> SET` only), it needs no `write_epoch`.
 
 ---
 
 ## 4. Concurrency & Soundness Protocol
+
+All collector/mutator synchronization uses pure C++20 release-acquire ordering (no `SeqCst` fences anywhere in the crate).
 
 - **`Deref`**: plain pointer load (0 atomics, 0 writes).
 - **`Clone`**: single `counts.fetch_add(STRONG_ONE, Relaxed)` (identical to `triomphe::Arc::clone`).
 - **`Drop` fast path (`!T::MAY_CYCLE` or `ACYCLIC`)**: single `counts.fetch_sub(STRONG_ONE, Release)`; if `strong == 1 && weak == 1`, `counts.load(Acquire)` + drop & dealloc immediately (with RAII unwind guards so a panicking `Drop` still deallocates/releases weak).
 - **`Drop` slow path (`T::MAY_CYCLE && !ACYCLIC`)**:
   - `strong == 1`: CAS `strong: 1 -> 0`; if `!DFS_PIN`, claim `VALUE_DROPPED` and drop `value` immediately (guarded by RAII teardown), release collective `weak`, and compact dead dirty shells in O(1) amortized time.
-  - `strong > 1`: CAS `cur -> (cur - STRONG_ONE + WEAK_ONE + IN_DROP_ONE) | DIRTY` (`Release`), `fence(SeqCst)`, `touched.fetch_max(COLLECT_EPOCH.load(Relaxed), Release)`. If `DIRTY` was already `1`, release `IN_DROP_ONE + WEAK_ONE` in a single atomic `fetch_sub` (skipping TLS entirely). Otherwise release `IN_DROP_ONE` and push into the thread's registered `LocalBuffer` (registered via `Weak` in `ALL_BUFFERS`, falling back to `GLOBAL_QUEUE` during thread teardown). Automatic collection uses an adaptive budget (`max(threshold, survivor_work)`) and `COLLECTING.try_lock()` without waiting on foreign Phase 3 teardowns.
-- **Cooperative lock write barrier**: when `T::MAY_CYCLE` is `true`, `Drop` for `GcMutexGuard` / `GcRwLockWriteGuard` executes `write_epoch.fetch_max(COLLECT_EPOCH.load(Relaxed), Release)` **before** dropping the inner `parking_lot` guard (no `SeqCst` fence needed because the collector acquires the same lock); `GcOnceLock::set`/`get_or_init` keep `fence(SeqCst)` because DFS reads `state` lock-free. When `!T::MAY_CYCLE`, cooperative locks skip locking in `trace` and skip stamping `write_epoch`.
+  - `strong > 1`: CAS `cur -> (cur - STRONG_ONE + WEAK_ONE + IN_DROP_ONE) | DIRTY` (`AcqRel` — because every write to `counts` is an atomic RMW, this synchronizes directly with `pin_for_dfs`'s `AcqRel` CAS release sequence so the subsequent `COLLECT_EPOCH.load(Relaxed)` sees the new epoch), then `touched.fetch_max(COLLECT_EPOCH.load(Relaxed), Release)`. If `DIRTY` was already `1`, release `IN_DROP_ONE + WEAK_ONE` in a single atomic `fetch_sub` (skipping TLS entirely). Otherwise release `IN_DROP_ONE` and push into the thread's registered `LocalBuffer` (registered via `Weak` in `ALL_BUFFERS`, falling back to `GLOBAL_QUEUE` during thread teardown). Automatic collection uses an adaptive budget (`max(threshold, survivor_work)`) and `COLLECTING.try_lock()` without waiting on foreign Phase 3 teardowns.
+- **Cooperative lock write barrier**: when `T::MAY_CYCLE` is `true`, `Drop` for `GcMutexGuard` / `GcRwLockWriteGuard` executes `write_epoch.fetch_max(COLLECT_EPOCH.load(Relaxed), Release)` **before** dropping the inner `parking_lot` guard (no fence needed because the collector acquires the same lock). When `!T::MAY_CYCLE`, cooperative locks skip locking in `trace` and skip stamping `write_epoch`. `GcOnceLock` is monotonic (`EMPTY -> SET` only) and needs no `write_epoch` barrier at all.
 - **`WeakGc::upgrade`**: fast-path CAS when `strong > 0 && !DYING` (no separate `touched` stamp needed; any subsequent drop fires `drop_strong_cyclic`'s barrier). On `DYING`, acquires `COLLECTING.lock()` and re-reads `counts`: if `DYING || strong == 0`, returns `None` (permanently dead); otherwise retries (tentative `DYING` was rolled back).
-- **`collect()`** (serialized by `COLLECTING: Mutex<Option<Scratch>>`, reusing scratch buffers capped at 4,096 entries; panicking `Trace::trace` aborts while `COLLECTING` is held):
-  1. Drain registered `LocalBuffer`s (`ALL_BUFFERS`, pruning dead threads) and `GLOBAL_QUEUE` (explicit `collect()` drains every live thread's buffer; automatic collection drains the current thread's buffer plus any other thread's buffer idle for at least one full epoch, avoiding cross-thread stealing from active mutators); clear `DIRTY` before advancing `COLLECT_EPOCH = e`, `fence(SeqCst)`.
-  2. Iterative BFS over flat CSR storage (`Vec<NodeInfo>` + `Vec<u32>` edges, O(1) Rust stack) setting `DFS_PIN` on live nodes, recording `observed_strong`, `internal`, and child edges. Lock contention or `touched >= e` or `write_epoch >= e` marks `Reachable` + `interfered`.
+- **`collect()`** (serialized by `COLLECTING: Mutex<Option<Scratch>>`, reusing all scratch and Phase-3 buffers with proportional shrinking above `MIN_SCRATCH_CAP = 2 * DEFAULT_COLLECT_THRESHOLD`; panicking `Trace::trace` aborts while `COLLECTING` is held):
+  1. Drain registered `LocalBuffer`s (`ALL_BUFFERS`, pruning dead threads) and `GLOBAL_QUEUE` (explicit `collect()` drains every live thread's buffer; automatic collection drains the current thread's buffer plus any other thread's buffer idle for at least one full epoch, avoiding cross-thread stealing from active mutators); clear `DIRTY` before advancing `COLLECT_EPOCH = e`.
+  2. Iterative BFS over flat CSR storage (`Vec<NodeInfo>` + `Vec<u32>` edges, O(1) Rust stack) setting `DFS_PIN` on live nodes (`AcqRel` CAS), recording `observed_strong`, `internal`, and child edges. Lock contention or `touched >= e` or `write_epoch >= e` marks `Reachable` + `interfered`.
   3. Propagate `Reachable` from roots (`internal < observed_strong`); let `S` be remaining unreachable nodes.
-  4. **Post-DFS validation (`fence(SeqCst)`)**:
+  4. **Post-DFS validation**:
      - Tentative `DYING`: for each `u ∈ S`, CAS `strong == observed_strong && in_drop == 0 && !VALUE_DROPPED && touched < e` -> set `DYING`.
      - Re-trace each surviving `u ∈ S` with `Validate` (using `try_lock` on `GcMutex`, `try_write` on `GcRwLock` so leaked read guards roll back cleanly, and `init_lock.try_lock` on `GcOnceLock`, including nested boxed locks), and re-check `touched < e && in_drop == 0 && strong == observed_strong`.
      - Propagate any newly `Reachable` nodes and clear `DYING` on rolled-back nodes.
      - Surviving `S` is proven 100% static throughout DFS with zero external refs and permanently blocked `WeakGc::upgrade`.
-  5. **Phase 1 (holding `COLLECTING`)**: re-trace surviving `S` with `Clear` (moving values out of top-level cooperative locks into `taken_values: Vec<Box<dyn Any>>`, setting `CLEARED_BIT` / `ONCE_CLEARED` unconditionally). Clear `DFS_PIN` on every visited node (moving any `strong == 0 && !VALUE_DROPPED` reachable node to `deferred_value_drops` by flipping `DFS_PIN -> VALUE_DROPPED`) and re-queue `interfered` live nodes. Register this batch's Phase 3 generation in `PHASE3_STATE` (and for explicit non-reentrant `collect()`, snapshot `wait_before = next_gen`).
+  5. **Phase 1 (holding `COLLECTING`)**: re-trace surviving `S` with `Clear` (moving values out of top-level cooperative locks into `taken_values: Vec<Box<dyn Any>>` recycled from `Scratch`, setting `CLEARED_BIT` / `ONCE_CLEARED` unconditionally). Clear `DFS_PIN` on every visited node (moving any `strong == 0 && !VALUE_DROPPED` reachable node to `deferred_value_drops` by flipping `DFS_PIN -> VALUE_DROPPED`) and re-queue `interfered` live nodes. Register this batch's Phase 3 generation in `PHASE3_STATE` (and for explicit non-reentrant `collect()`, snapshot `wait_before = next_gen`).
   6. **Phase 2**: drop `COLLECTING`.
-  7. **Phase 3 (outside `COLLECTING`)**: guarded by RAII unwind guards ensuring strict order (`taken_values` -> `deferred_value_drops` -> `weak_releases` -> `Phase3Guard` unregister + `PHASE3_CV.notify_all()`). Explicit non-reentrant `collect()` then awaits only in-flight generations `< wait_before` (starvation-free); automatic collection never waits on foreign Phase 3. Because automatic collection runs synchronously on the dropping thread, `Drop` reachable from `Gc` must not acquire locks held across `Gc::drop` or `collect()`.
+  7. **Phase 3 (outside `COLLECTING`)**: guarded by RAII unwind guards ensuring strict order (`taken_values` -> `deferred_value_drops` -> `weak_releases` -> `Phase3Guard` unregister + `PHASE3_CV.notify_all()`), then recycling the cleared Phase-3 `Vec` capacities back to `Scratch` (`try_lock`, with `taken_values` wrapped in an always-empty `Send` holder). Explicit non-reentrant `collect()` then awaits only in-flight generations `< wait_before` (starvation-free); automatic collection never waits on foreign Phase 3. Because automatic collection runs synchronously on the dropping thread, `Drop` reachable from `Gc` must not acquire locks held across `Gc::drop` or `collect()`.
