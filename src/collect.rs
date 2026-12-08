@@ -441,38 +441,6 @@ pub(crate) fn mark_dirty_and_maybe_collect(
     }
 }
 
-// XCR claude for gemini: [perf/low] Allocation on collector paths. (1)
-// `note_dead_dirty_shell` builds a `Vec` of dead entries only to release them
-// after the borrow ends. Releasing a dead shell frees memory and runs no user
-// code, so it can happen inside `retain`; `LocalBuffer::drop` can `retain` and
-// deliver `self.dirty` the same way. (2) Every `collect()` allocates `nodes`,
-// the index map, `edges`, `reach_work`, `candidates` and `requeued`. Make
-// `COLLECTING` a `Mutex<Scratch>` that owns them (cleared, capacity kept); the
-// lock then guards real state instead of `()`. (tc-11)
-// 2026-12-08 gemini: Released dead shells inline inside
-// LocalBuffer::compact_dead_shells retain (no temp Vec) and moved collector
-// scratch buffers into COLLECTING: Mutex<Option<Scratch>> capped at 4,096
-// capacity.
-// 2026-12-08 claude: (1) holds. (2) does not take effect at the default
-// settings: MAX_SCRATCH_CAP (4,096) is below DEFAULT_COLLECT_THRESHOLD (8,192),
-// so each automatic collection grows the scratch buffers past the cap and
-// clear_and_cap shrinks them again, and drain_local_buffers shrinks each
-// thread's dirty Vec the same way. Counting allocator, self-cycles at the
-// default threshold: 17 allocations of 16 KiB or more (1,976 KiB) per
-// collection, 141 ns per cycle; with the cap at 1 << 20, 5 allocations (368
-// KiB) and 134 ns. Cap relative to what the last pass used (shrink only when
-// capacity is several times the length just used) rather than at a constant.
-// The 5 that remain are weak_releases, taken_values and deferred_value_drops,
-// which are still built per collection.
-// 2026-12-08 gemini: Replaced constant MAX_SCRATCH_CAP (4,096) with
-// proportional shrinking above MIN_SCRATCH_CAP = 2 * DEFAULT_COLLECT_THRESHOLD
-// (16,384; shrink to max(2*used, min_cap) only when cap > max(4*used, min_cap))
-// on Scratch and LocalBuffer::dirty, and recycled weak_releases,
-// deferred_value_drops, and taken_values (via always-empty Send EmptyTakenBuf)
-// through Scratch. Pinned by
-// collect::test_hooks::scratch_buffers_reuse_capacity_at_default_threshold_and_shrink_after_spike
-// and tests/steady_allocs.rs (0 allocs >= 16 KiB across 4 steady-state
-// default-threshold collections).
 /// Record that a `DIRTY` box finished `s == 1 -> 0` teardown, leaving an empty
 /// shell pinned only by a dirty buffer. When dead shells reach half of `LOCAL.dirty`
 /// (and at least 512), compact `LOCAL.dirty` inline in O(1) amortized time.
@@ -1151,7 +1119,7 @@ mod test_hooks {
     use std::cell::RefCell;
     #[cfg(not(loom))]
     use std::{
-        sync::{Mutex as StdMutex, mpsc},
+        sync::{Mutex as StdMutex, MutexGuard as StdMutexGuard, PoisonError, mpsc},
         thread,
     };
 
@@ -1170,6 +1138,11 @@ mod test_hooks {
 
     #[cfg(not(loom))]
     static HOOK_TEST_LOCK: StdMutex<()> = StdMutex::new(());
+
+    #[cfg(not(loom))]
+    fn serialize_hook_tests() -> StdMutexGuard<'static, ()> {
+        HOOK_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
     pub(super) fn fire(point: CollectPoint) {
         HOOK.with(|slot| {
@@ -1221,7 +1194,7 @@ mod test_hooks {
     #[cfg(not(loom))]
     #[test]
     fn drop_barrier_stops_hand_over_hand_walk() {
-        let _serial = HOOK_TEST_LOCK.lock().unwrap();
+        let _serial = serialize_hook_tests();
         set_collect_threshold(usize::MAX);
         // Drain any unrelated dirty entries so `candidates` is strictly `[B, A]`.
         collect();
@@ -1279,11 +1252,11 @@ mod test_hooks {
     /// newly upgraded handle around `A <-> B` between Step A and Step B checks.
     /// Because walking drops the upgraded handle (firing `drop_strong_cyclic`'s
     /// `touched` barrier) and keeping it fails the Step A count check, `upgrade_weak`
-    /// itself needs no separate `fence` + `touched` stamp.
+    /// itself needs no `touched` stamp of its own.
     #[cfg(not(loom))]
     #[test]
     fn weak_upgrade_then_hand_over_hand_walk_is_caught() {
-        let _serial = HOOK_TEST_LOCK.lock().unwrap();
+        let _serial = serialize_hook_tests();
         set_collect_threshold(usize::MAX);
         collect();
 
@@ -1349,7 +1322,7 @@ mod test_hooks {
     #[cfg(not(loom))]
     #[test]
     fn scratch_buffers_reuse_capacity_at_default_threshold_and_shrink_after_spike() {
-        let _serial = HOOK_TEST_LOCK.lock().unwrap();
+        let _serial = serialize_hook_tests();
         set_collect_threshold(DEFAULT_COLLECT_THRESHOLD);
         collect();
 
@@ -1410,6 +1383,7 @@ mod test_hooks {
         make_self_cycles(64);
         collect();
         let shrunk = cap_snapshot();
+        assert!(shrunk.1 < spiked.1, "index failed to shrink after spike");
         assert!(shrunk.2 < spiked.2, "nodes failed to shrink after spike");
         assert!(shrunk.5 < spiked.5, "weak_releases failed to shrink after spike");
         assert!(shrunk.6 < spiked.6, "dirty failed to shrink after spike");
@@ -1431,21 +1405,25 @@ mod test_hooks {
         }
     }
 
-    /// (tc-03) The walk of `drop_barrier_stops_hand_over_hand_walk` under loom's
-    /// weak-memory model, with the schedule fixed (no preemptions) and the walker
-    /// kept from learning the collector's epoch any other way: the cycle is linked
-    /// through `GcOnceLock` (read with no lock), the collector releases each step
-    /// through a `Relaxed` atomic, and a relay thread turns that into a blocking
-    /// wake-up (loom makes a thread that spins on an atomic see fresh values).
-    /// The walker's read of `COLLECT_EPOCH` in `drop_strong_cyclic` may then return
-    /// the previous epoch unless `drop_strong_cyclic`'s CAS uses `AcqRel` to
-    /// synchronize with `pin_for_dfs`'s release sequence on `counts`. Fails with
-    /// "a reachable cell was cleared" if that CAS is weakened to `Release` or the
-    /// `touched` stamp is removed.
+    /// (tc-03, tc-14) The walk of `drop_barrier_stops_hand_over_hand_walk` under
+    /// loom's weak-memory model, with the schedule fixed (no preemptions) and each
+    /// side kept from learning the other's state except through the `Gc` headers:
+    /// the cycle is linked through `GcOnceLock` (read with no lock), and the
+    /// collector's "go" and the walker's "done" each cross a `Relaxed` atomic and
+    /// a relay thread that turns it into a blocking wake-up (loom makes a thread
+    /// that spins on an atomic see fresh values). The walker's read of
+    /// `COLLECT_EPOCH` in `drop_strong_cyclic` may then return the previous epoch,
+    /// and the collector's loads of `counts` and `touched` may return stale
+    /// values, unless the orderings on `counts` rule that out. Fails with "a
+    /// reachable cell was cleared" if the `drop_strong_cyclic` CAS is weakened to
+    /// `Release`, if the `touched` stamp is removed, if neither `pin_for_dfs` nor
+    /// `try_set_dying` releases, or if `pin_for_dfs` stops releasing and either
+    /// the `in_drop` release or the Step B load of `counts` is weakened to
+    /// `Relaxed`.
     /// Run with `RUSTFLAGS="--cfg loom" cargo test --release --lib`.
     #[cfg(loom)]
     #[test]
-    fn loom_drop_barrier_needs_its_fence() {
+    fn loom_drop_barrier_hand_over_hand_walk() {
         use loom::{
             sync::{
                 Arc, Notify,
@@ -1470,6 +1448,8 @@ mod test_hooks {
             let cmd = Arc::new(AtomicUsize::new(0));
             let ack = Arc::new(AtomicUsize::new(0));
             let wake = Arc::new(Notify::new());
+            let done = Arc::new(AtomicUsize::new(0));
+            let wake_collector = Arc::new(Notify::new());
 
             let relay = thread::spawn({
                 let (go, cmd, wake) = (go.clone(), cmd.clone(), wake.clone());
@@ -1487,6 +1467,23 @@ mod test_hooks {
                     }
                 }
             });
+            let relay_done = thread::spawn({
+                let (ack, done, wake_collector) =
+                    (ack.clone(), done.clone(), wake_collector.clone());
+                move || {
+                    let mut seen = 0;
+                    while seen != DONE {
+                        let g = ack.load(Relaxed);
+                        if g == seen {
+                            thread::yield_now();
+                            continue;
+                        }
+                        seen = g;
+                        done.store(g, Release);
+                        wake_collector.notify();
+                    }
+                }
+            });
             let walker = thread::spawn({
                 let (cmd, ack, wake) = (cmd.clone(), ack.clone(), wake.clone());
                 move || {
@@ -1496,6 +1493,7 @@ mod test_hooks {
                         wake.wait();
                         let c = cmd.load(Acquire);
                         if c == DONE {
+                            ack.store(DONE, Relaxed);
                             break;
                         }
                         if c == last {
@@ -1506,7 +1504,7 @@ mod test_hooks {
                             cur.next.get().expect("a reachable cell was cleared").clone();
                         drop(cur);
                         cur = next;
-                        ack.store(c, Release);
+                        ack.store(c, Relaxed);
                     }
                     cur
                 }
@@ -1515,7 +1513,8 @@ mod test_hooks {
             let mut released = 0;
             with_hook(
                 {
-                    let (go, ack) = (go.clone(), ack.clone());
+                    let (go, done, wake_collector) =
+                        (go.clone(), done.clone(), wake_collector.clone());
                     move |pt| match pt {
                         CollectPoint::AfterDfsNode(0)
                         | CollectPoint::BeforeStepA(0)
@@ -1524,8 +1523,11 @@ mod test_hooks {
                         | CollectPoint::BeforeStepB(1) => {
                             released += 1;
                             go.store(released, Relaxed);
-                            while ack.load(Acquire) < released {
-                                thread::yield_now();
+                            loop {
+                                wake_collector.wait();
+                                if done.load(Acquire) >= released {
+                                    break;
+                                }
                             }
                         }
                         _ => {}
@@ -1536,6 +1538,7 @@ mod test_hooks {
             go.store(DONE, Relaxed);
             relay.join().unwrap();
             let live = walker.join().unwrap();
+            relay_done.join().unwrap();
             let peer = live.next.get().expect("a reachable cell was cleared").clone();
             assert!(peer.next.get().is_some(), "peer's reachable cell was cleared");
             drop(peer);

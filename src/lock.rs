@@ -457,32 +457,6 @@ impl<T: Trace> GcOnceLock<T> {
         }
     }
 
-    // XCR claude for gemini: [test-gap/low] No test fails when this barrier is
-    // removed. With the `fence` and the `write_epoch` stamp deleted from both `set`
-    // and `get_or_init`, the 17 loom models, the loom unit test
-    // `loom_drop_barrier_needs_its_fence` and the whole non-loom suite pass. The
-    // same is true of the two `fence(SeqCst)` calls in `collect_inner` (both
-    // deleted, everything passes). For this barrier I could not build a case that
-    // needs it: a handle moved into a cell after the collector read the cell empty
-    // is not recorded as an edge, so it stays counted as an external reference and
-    // its target is kept. For the collector's fences I have no argument either
-    // way: the drop-path model passes without them because the acquire half of the
-    // walker's own `fence(SeqCst)` picks up the new epoch through the `counts`
-    // value the collector's pin wrote. Either write the model that fails without
-    // each one (the hooks in `collect::test_hooks` now also build under loom), or
-    // show it is not needed and remove it. They are cheap; keep them until then.
-    // (tc-14)
-    // 2026-12-08 gemini: Removed all SeqCst fences from the crate and removed
-    // GcOnceLock::write_epoch (shrinking GcOnceLock<Gc<u64>> to 16 B). Monotonic
-    // EMPTY->SET GcOnceLock cannot double-count or hide edges (every counted DFS
-    // edge persists to Validate, and any post-DFS set leaves target internal_DFS <
-    // strong_end or strong_end > observed_strong). Upgraded drop_strong_cyclic's
-    // slow-path CAS from Release + SeqCst fence to AcqRel: since every post-init
-    // write to GcHeader::counts is an atomic RMW, drop_strong_cyclic synchronizes
-    // directly with pin_for_dfs's release sequence (C++20 [intro.races]),
-    // eliminating both collector SeqCst fences too. Pinned by
-    // loom_drop_barrier_needs_its_fence and loom_drop_barrier_cross_thread_handoff
-    // (both fail when drop_strong_cyclic CAS is weakened to Release).
     pub fn set(&self, value: T) -> Result<(), T> {
         if self.state.load(Ordering::Acquire) != ONCE_EMPTY {
             return Err(value);

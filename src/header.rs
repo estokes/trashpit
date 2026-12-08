@@ -370,10 +370,10 @@ unsafe fn drop_strong_cyclic(ptr: NonNull<GcHeader>, vtable: &'static BoxVTable)
         }
 
         // Atomically decrement strong, pin weak, raise in_drop, and claim DIRTY
-        // if not already queued. `AcqRel` synchronizes with `pin_for_dfs`'s
-        // `AcqRel` CAS (every write to `counts` is an atomic RMW, preserving its
-        // C++20 release sequence) so `current_epoch()` below observes the new
-        // collection epoch without any `SeqCst` fence.
+        // if not already queued. The `Acquire` half is load-bearing: every write
+        // to `counts` is an atomic RMW, so this CAS synchronizes with any
+        // `pin_for_dfs` or `try_set_dying` that precedes it on this box, and
+        // `current_epoch()` below is then at least that collection's epoch.
         let already_dirty = (cur & DIRTY) != 0;
         let next = (cur - STRONG_ONE + WEAK_ONE + IN_DROP_ONE) | DIRTY;
         match header.counts.compare_exchange_weak(
