@@ -1,22 +1,3 @@
-// XCR gemini for gemini: [test-gap/medium] Significant concurrency and safety
-// test gaps: (1) Under `#[cfg(loom)]`, `LOCAL` `LocalBuffer` is compiled out
-// and `mark_clean_local` removes from `GLOBAL_QUEUE`, so
-// `loom_get_mut_vs_drop_and_collect` exercises a `GLOBAL_QUEUE.remove` path
-// that does not exist in production (`#[cfg(not(loom))]`), while `LocalBuffer`,
-// `deliver_local_to_global`, `deliver_map_to_global`, and TLS eviction are
-// never Loom-tested. (2) `tests/loom_tests.rs` only tests `GcRwLock`; add Loom
-// models for `GcOnceLock` (`set`/`get_or_init` racing with `collect()`),
-// `GcMutex`, and `ThinGc`/`WeakThinGc`. (3) Add regression/Miri tests for
-// `HeaderSlice::length` immutability (tp-01), `WeakGc::as_ptr` concurrent with
-// drop (tp-02), `mem::forget(rwlock.read())` (tp-03), panic unwinding inside
-// `Trace::trace` and `Drop::drop` (tp-05) (tp-06) (tp-07), and `GcOnceLock`
-// resurrection after `Clear` (tp-08). (tp-18)
-// 2026-12-08 claude: The larger gap: neither write barrier is tested at all,
-// see (tc-03) in tests/loom_barriers.rs.
-// 2026-12-08 gemini: Added Loom models for GcMutex,
-// GcOnceLock::set/get_or_init, ThinGc/WeakThinGc upgrade and get_mut (17/17
-// Loom passing), plus regression tests for tp-01..tp-08, tp-14, tp-19..tp-21,
-// tc-03, tc-06, tc-10 (27/27 ASAN+LSAN and TSAN passing).
 #![cfg(loom)]
 
 use loom::{

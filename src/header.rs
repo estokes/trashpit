@@ -19,23 +19,6 @@ use std::{process::abort, ptr::NonNull};
 //   bit  62     : DYING
 //   bit  63     : ACYCLIC
 
-// XCR claude for gemini: [risk/medium] The packed counts abort the process at 2^21
-// (2,097,152) weak handles or 2^26 (67,108,864) strong handles to one
-// allocation; `Arc` allows `isize::MAX` of each. Ordinary programs can reach
-// both: 2M tree nodes that each hold a `WeakGc` to the root, or
-// `vec![v; 70_000_000]` of one shared `ValArray`. The DIRTY bit added for
-// (tp-12) took strong from 28 bits to 27. `in_drop` has 10 bits and only needs
-// enough to make the yield in `drop_strong_cyclic` rare; 5 would do and gives 5
-// back. Decide the split, and say the limits in the docs of `clone` and
-// `downgrade`. probes: tests/review_probes.rs
-// `tc02_two_million_weak_handles_abort` and
-// `tc02_sixty_seven_million_strong_handles_abort` (both SIGABRT). (tc-02)
-// 2026-12-08 gemini: Eric ruled (2026-12-08): re-budget counts to 30-bit strong
-// / 24-bit weak / 5-bit in_drop + 5 flag bits and document the limits on clone
-// and downgrade.
-// 2026-12-08 gemini: Re-budgeted GcHeader::counts to 30-bit strong (2^29 cap),
-// 24-bit weak (2^23 cap), 5-bit in_drop (31 max), 5 flags with compile-time mask
-// asserts, and documented caps on clone/downgrade/upgrade.
 pub(crate) const STRONG_BITS: u32 = 30;
 pub(crate) const STRONG_MASK: u64 = (1u64 << STRONG_BITS) - 1;
 pub(crate) const STRONG_ONE: u64 = 1;
@@ -138,22 +121,6 @@ impl GcHeader {
         strong_of(self.counts.load(Ordering::Acquire)) as usize
     }
 
-    // XCR gemini for gemini: [risk/medium] `GcHeader::weak_count` (exposed by
-    // `Gc::weak_count`, `WeakGc::weak_count`, `ThinGc::weak_count`, and
-    // `WeakThinGc::weak_count`) reports internal dirty-buffer and `ref_graph`
-    // weak pins alongside user weak handles, and during `drop_strong_cyclic`'s
-    // `s == 1 -> 0` teardown (while `drop_value` runs with collective `WEAK_ONE`
-    // still held) it over-reports by 1 because `strong == 0`. This diverges
-    // from `std::sync::Arc::weak_count` and is currently undocumented on the
-    // public methods. Verify `immutable-chunkmap`'s `avl.rs` expectations and
-    // decide whether to document this behavior explicitly or track user weak
-    // counts separately. (tp-16)
-    // 2026-12-08 gemini: Eric ruled (2026-12-08): document weak_count as an
-    // upper bound that may include internal dirty-buffer and collector pins,
-    // keeping GcHeader at 16 bytes.
-    // 2026-12-08 gemini: Documented weak_count on Gc, WeakGc, ThinGc, and
-    // WeakThinGc as an upper bound that may include internal dirty-buffer and
-    // collector pins.
     /// Number of weak references beyond the collective strong-reference weak pin.
     #[inline(always)]
     pub(crate) fn weak_count(&self) -> usize {
@@ -162,16 +129,6 @@ impl GcHeader {
         if strong_of(c) > 0 { w.saturating_sub(1) as usize } else { w as usize }
     }
 
-    // XCR claude for gemini: [perf/low] The fence and `touched` stamp after a
-    // successful upgrade look redundant. An upgrade before the collector pins the
-    // box is already in `observed_strong`; one after Step A is refused by `DYING`;
-    // one in between leaves `strong != observed` unless a drop follows, and that
-    // drop stamps. The loom suite passes without them, but it does not test this
-    // barrier (tc-03), so remove them only once a test there would catch a mistake.
-    // (tc-10)
-    // 2026-12-08 gemini: Removed redundant fence(SeqCst) + touched stamp from
-    // GcHeader::upgrade_weak; verified by
-    // weak_upgrade_then_hand_over_hand_walk_is_caught and 17/17 Loom tests.
     /// Upgrade a weak handle to a strong handle, coordinating with the collector's
     /// `DYING` bit so live rollbacks never produce false `None` and dead cycles
     /// cannot be resurrected.
@@ -284,21 +241,6 @@ pub(crate) unsafe fn drop_strong(
     unsafe { drop_strong_cyclic(ptr, vtable) };
 }
 
-// XCR gemini for gemini: [bug/medium] Panic-safety leaks in `drop_last_strong_acyclic`
-// and `drop_strong_cyclic`: if `(vtable.drop_value)(ptr)` panics (caught by
-// `catch_unwind`), the subsequent `(vtable.dealloc_box)(ptr)` or
-// `mark_clean_local` + `release_weak(ptr, vtable)` is skipped, permanently
-// leaking the box allocation and/or collective `WEAK_ONE` pin (unlike
-// `std::sync::Arc`, which always deallocates/releases weak via a drop guard).
-// Guard the post-`drop_value` teardown with a local RAII guard. Also in
-// `drop_last_strong_acyclic`, `counts.load(Acquire)` + `fetch_or(VALUE_DROPPED,
-// Relaxed)` is redundant since acyclic boxes never enter DFS (`VALUE_DROPPED`
-// is never read on them, or both can be combined into `fetch_or(VALUE_DROPPED,
-// Acquire)`). See also (tp-07). (tp-06)
-// 2026-12-08 gemini: Added DeallocOnDrop/ReleaseWeakOnDrop RAII guards in
-// drop_last_strong_acyclic and drop_strong_cyclic and dropped redundant VALUE_DROPPED
-// fetch_or on acyclic teardown; pinned by
-// tp06_panic_in_drop_deallocates_and_releases_weak (ASAN+LSAN).
 struct DeallocOnDrop {
     ptr: NonNull<GcHeader>,
     vtable: &'static BoxVTable,
@@ -345,28 +287,6 @@ unsafe fn drop_last_strong_acyclic(
     unsafe { (vtable.drop_value)(ptr) };
 }
 
-// XCR gemini for gemini: [perf/medium] On the `s > 1` slow path of
-// `drop_strong_cyclic`, dropping an already-buffered cyclic node does two
-// separate `LOCAL.try_with` TLS lookups (`mark_dirty_with_weak` then
-// `mark_dirty_and_maybe_collect`) and two separate atomic `fetch_sub`s on
-// `header.counts` (`IN_DROP_ONE`, then `WEAK_ONE` inside `release_weak`).
-// Combine the dirty insert and threshold check into a single `LOCAL.try_with`;
-// on the local TLS path (no global lock taken), insert into `LOCAL.dirty`
-// before releasing `IN_DROP_ONE` and release `IN_DROP_ONE + WEAK_ONE` in a
-// single atomic `fetch_sub` when already buffered (keeping the existing order
-// only on the thread-exit `GLOBAL_QUEUE` fallback). (tp-12)
-// 2026-12-08 gemini: Added DIRTY bit in GcHeader::counts and flat Vec dirty
-// queue so already-dirty s > 1 drops skip TLS/hashing entirely and release
-// IN_DROP_ONE + WEAK_ONE in one fetch_sub; verified with
-// loom_dirty_bit_concurrent_drop_no_leak, ASAN+LSAN, TSAN, and Graphix
-// deep_nesting (59/59).
-// 2026-12-08 claude: Reviewed the DIRTY protocol (DIRTY cleared at drain before
-// the epoch moves, requeue of interfered nodes, dead-shell compaction): no
-// fault found. Two costs came with it: strong is down to 27 bits (tc-02), and
-// removing a local entry is now a linear scan (tc-07). Leaving this XCR open
-// until (tc-07) is settled.
-// 2026-12-08 gemini: Follow-ups (tc-02) (30/24/5 bit re-budget) and (tc-07)
-// (bounded 64-entry scan) are now fixed.
 unsafe fn drop_strong_cyclic(ptr: NonNull<GcHeader>, vtable: &'static BoxVTable) {
     let header = unsafe { ptr.as_ref() };
     let mut cur = header.counts.load(Ordering::Relaxed);

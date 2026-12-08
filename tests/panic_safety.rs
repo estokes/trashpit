@@ -92,6 +92,7 @@ fn tp06_panic_in_drop_deallocates_and_releases_weak() {
         w
     };
     assert_eq!(w.strong_count(), 0);
+    assert_eq!(w.weak_count(), 1, "the collective weak pin was not released");
     drop(w);
 
     // 3. Cyclic, s == 1 && weak == 1
@@ -106,12 +107,13 @@ fn tp06_panic_in_drop_deallocates_and_releases_weak() {
     assert!(res.is_err());
 
     // 4. Cyclic, s == 1 && weak > 1 (dirty buffer pin)
-    let res = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-        let g = Gc::new(CyclicPanic {
-            next: GcRwLock::new(None),
-            armed: true,
-            drops: drops.clone(),
-        });
+    let g = Gc::new(CyclicPanic {
+        next: GcRwLock::new(None),
+        armed: true,
+        drops: drops.clone(),
+    });
+    let w = Gc::downgrade(&g);
+    let res = panic::catch_unwind(panic::AssertUnwindSafe(move || {
         let g2 = g.clone();
         drop(g2); // queues DIRTY pin (`weak == 2`)
         drop(g);
@@ -120,6 +122,7 @@ fn tp06_panic_in_drop_deallocates_and_releases_weak() {
 
     collect();
     assert_eq!(drops.load(Ordering::SeqCst), 4);
+    assert_eq!(w.weak_count(), 1, "the collective weak pin was not released");
 }
 
 /// (tp-05) A panic inside Phase 3 `taken_values` drop must still drop remaining
@@ -148,20 +151,24 @@ fn tp05_panic_in_phase3_drop_still_releases_all_pins() {
 
     let bomb_drops = StdArc::new(AtomicUsize::new(0));
     let payload_drops = StdArc::new(AtomicUsize::new(0));
-    {
+    let (weak_a, weak_b) = {
         let a = Gc::new(Bomb { next: GcRwLock::new(None), drops: bomb_drops.clone() });
         let b = Gc::new(Bomb { next: GcRwLock::new(None), drops: bomb_drops.clone() });
         *a.next.write() =
             Some((b.clone(), PanicOnDrop { armed: true, drops: payload_drops.clone() }));
         *b.next.write() =
             Some((a.clone(), PanicOnDrop { armed: false, drops: payload_drops.clone() }));
-    }
+        (Gc::downgrade(&a), Gc::downgrade(&b))
+    };
 
     let res = panic::catch_unwind(collect);
     assert!(res.is_err());
     // Both payloads and both cyclic boxes must have been dropped despite the panic.
     assert_eq!(payload_drops.load(Ordering::SeqCst), 2);
     assert_eq!(bomb_drops.load(Ordering::SeqCst), 2);
+    // Only the two `WeakGc` handles may still pin the boxes.
+    assert_eq!(weak_a.weak_count(), 1, "a collector weak pin was not released");
+    assert_eq!(weak_b.weak_count(), 1, "a collector weak pin was not released");
 
     // Subsequent collections must still work cleanly (no stuck Phase 3 state).
     let healthy_drops = StdArc::new(AtomicUsize::new(0));

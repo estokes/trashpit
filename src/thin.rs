@@ -20,20 +20,6 @@ use std::{
     slice::{self, SliceIndex},
 };
 
-// XCR gemini for gemini: [bug/critical] `HeaderSlice::length` is `pub`, and
-// `ThinGc::get_mut` returns `Option<&mut HeaderSlice<H, [T]>>`. Safe Rust can
-// overwrite `length` (e.g. to `0` or `1_000_000`), breaking the memory-safety
-// invariant relied upon by `data_ptr_mut`, `ThinVTable::drop_value_erased`, and
-// `ThinVTable::dealloc_box_erased` -> immediate OOB reads, dropping uninit
-// memory, and calling `dealloc` with the wrong `Layout`. Make `length` private
-// (matching `triomphe::HeaderSliceWithLength`) and expose a read-only getter
-// `len(&self) -> usize` if needed. (tp-01)
-// 2026-12-08 claude: Confirmed. `ThinGc::get_mut(&mut s).unwrap().length = 2`
-// compiles, and `s.slice().len()` then returns 2 for a 3-element slice
-// (tests/review_probes.rs `tp01_safe_code_can_overwrite_length`); the dealloc
-// then uses the wrong layout.
-// 2026-12-08 gemini: Made HeaderSlice::length private and added read-only
-// len()/is_empty(); pinned by HeaderSlice compile_fail doctest in src/thin.rs.
 /// Inline header, slice length, and trailing slice stored inside a [`ThinGc<H, T>`].
 ///
 /// The slice length is private so safe code cannot corrupt the allocation
@@ -166,20 +152,6 @@ impl<H: Trace + 'static, T: Trace + 'static> ThinVTable<H, T> {
         data.slice.trace(visitor)
     }
 
-    // XCR gemini for gemini: [bug/medium] Two panic-safety leaks in `ThinGc`:
-    // (1) `ThinVTable::drop_value_erased` drops `header_ptr` and `slice_ptr` in
-    // two separate `ptr::drop_in_place` calls, so if `H::drop` panics all `T`
-    // slice elements leak without running their destructors; calling
-    // `ptr::drop_in_place(data_ptr_mut::<H, T>(base))` uses Rust's own drop
-    // glue for `HeaderSlice<H, [T]>`, which drops `slice` even when `H::drop`
-    // unwinds. (2) In `ThinGc::from_header_and_iter`, `header.is_acyclic()` is
-    // called after `alloc(layout)` and before `InitGuard` is constructed, so a
-    // panic in `H::is_acyclic` leaks the allocation; compute `header.is_acyclic()`
-    // before `alloc(layout)` (matching `Gc::new`). See also (tp-06). (tp-07)
-    // 2026-12-08 gemini: Switched ThinVTable::drop_value_erased to
-    // ptr::drop_in_place(data_ptr_mut::<H, T>(base)) and computed
-    // header.is_acyclic() before alloc(layout); pinned by
-    // tp07_thin_gc_panic_in_header_drop_and_is_acyclic (ASAN+LSAN).
     unsafe fn drop_value_erased(ptr: NonNull<GcHeader>) {
         let base = ptr.cast::<u8>();
         unsafe { ptr::drop_in_place(data_ptr_mut::<H, T>(base)) };

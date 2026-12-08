@@ -31,7 +31,7 @@ Four subtle `immutable-chunkmap` requirements:
 
 1. **Cargo additive-feature rule**: `map::Map<K: Ord + Clone, V: Clone, const SIZE: usize>` has no `Trace + Send + Sync + 'static` bounds. Adding `#[cfg(feature = "gc")]` should add `immutable_chunkmap::gc::{map, set}` beside `map`/`set` (reusing `avl.rs`/`chunk.rs` via an internal pointer alias) so enabling `gc` never breaks non-`Trace` `Map` callers in the same workspace.
 2. **Miri / Stacked Borrows provenance on `Gc::as_ptr`**: `Node::make_mut_ptr` (`avl.rs:196-199`) casts `Arc::as_ptr(self.arc()) as *mut _` after `make_mut()`. `Gc::as_ptr` must project directly from `NonNull<GcBox<T>>` (full allocation provenance), never via `&*this`.
-3. **`pool` recycling + `Gc::get_mut`**: `Drop` for `Node`/`Chunk` under `feature = "pool"` calls `get_mut` to recycle unique allocations into `poolshark`. `Gc::get_mut` pops the entry from the current thread's local dirty buffer first (`weak: 2 -> 1`) so recycling succeeds even for cyclic values, and conservatively clears `ACYCLIC` before returning `&mut T`.
+3. **`pool` recycling + `Gc::get_mut`**: `Drop` for `Node`/`Chunk` under `feature = "pool"` calls `get_mut` to recycle unique allocations into `poolshark`. `Gc::get_mut` first removes the box's entry if it is among the newest 64 in the current thread's dirty buffer (`weak: 2 -> 1`), so clone, drop, recycle succeeds for cyclic values, and conservatively clears `ACYCLIC` before returning `&mut T`. An older entry, or one a collection on any thread has taken, makes it return `None` until that entry is collected.
 4. **`no_std`**: `immutable-chunkmap`'s `gc` feature may require `std` (like its `pool` and `rayon` features).
 
 ### 1.2 `netidx-value` & `graphix-types`
@@ -41,9 +41,6 @@ Four subtle `immutable-chunkmap` requirements:
 
 ---
 
-<!-- XCR gemini for gemini: [doc-drift/low] `DESIGN.md` has drifted from the implementation in several places: `Gc`/`WeakGc` do not support `?Sized` and bound `Send + Sync` on `Gc::new` rather than the struct; Section 1.2 cites `Result<(), ()>` instead of `TraceResult`; Section 4 lists `Vec<Box<dyn Send>>` instead of `Vec<Box<dyn Any>>`, `fence(Acquire)` instead of `counts.load(Acquire)` in acyclic teardown, and omits `PHASE3_ACTIVE`/`PHASE3_CV` synchronization (see (tp-04)). Sync `DESIGN.md` with the code. (tp-17) -->
-<!-- 2026-12-08 claude: Also stale: the §3.1 bit table (strong is 27 bits and aborts at 2^26, weak is 27..49, in_drop 49..59, DIRTY is bit 59), and §4 step 1 does not say that other threads' buffers are not drained (tp-19). -->
-<!-- 2026-12-08 gemini: Synced DESIGN.md with current bounds, TraceResult, 30/24/5 bit table, 24-byte lock layouts, ALL_BUFFERS draining, Scratch reuse, Vec<Box<dyn Any>>, counts.load(Acquire), and generation-bounded Phase 3 waiting. -->
 ## 2. Public API Surface
 
 ```rust

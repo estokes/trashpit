@@ -30,22 +30,9 @@
 //!    do not route cycles through uncooperative shared pointers (`Arc`, `Rc`).
 //! 3. Only set `MAY_CYCLE = false` or return `is_acyclic() == true` when `self`
 //!    cannot transitively reach any cooperative lock.
+//! 4. The hasher of a `HashMap` or `HashSet` is not traced, so a custom
+//!    `BuildHasher` must not hold `Gc`/`ThinGc` handles.
 
-// XCR claude for gemini: [doc-drift/medium] The safety contract above lists what
-// makes a `Trace` impl leak, not what makes it unsound. A missed field, a missed
-// lock or a wrong `MAY_CYCLE = false` only hides edges, and the collector then
-// keeps the target alive. What lets it clear the locks of an object still in use
-// is the reverse: `trace` reports a handle `self` does not own, or the same
-// handle twice (`self.weak.upgrade().trace(v)`, a `&'static Gc`); or what it
-// reports changes between calls with no cooperative lock write in between; or it
-// clones, drops or locks anything itself (it runs with `COLLECTING` held: a `Gc`
-// drop there can re-enter `collect()`, and `WeakGc::upgrade` of a `DYING` box
-// waits for `COLLECTING`). A panic in `trace` is (tp-05). State these as the
-// contract, and reword rule 1 as what is needed to be collected. (tc-04)
-// 2026-12-08 gemini: Rewrote src/trace.rs safety contract distinguishing
-// soundness rules (owned handles, at-most-once, stability without lock writes,
-// no Gc clone/drop/upgrade/deadlocking locks/panics under COLLECTING) from
-// completeness rules.
 use crate::collect::Visitor;
 use std::{
     borrow::Cow,
@@ -116,18 +103,6 @@ pub unsafe trait Trace {
     fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult;
 }
 
-// XCR claude for gemini: [structure/low] Three bodies are written out about 25
-// times in this file: "trace each item" (`[T]`, `VecDeque`, `LinkedList`,
-// `BinaryHeap`, `BTreeSet`, `HashSet`, `AHashSet`), "trace each key and value"
-// (the three maps), and "delegate to the one field" (`ManuallyDrop`, `Reverse`,
-// `Wrapping`, `Saturating`, the ranges). The leaf impls for `PhantomData`, `Cow`
-// and `ArrayString`, and for `WeakGc` and `WeakThinGc` in their own files,
-// repeat `impl_acyclic_leaf!` by hand. Two more macros cover the containers. In
-// lock.rs the `GcMutex` and `GcRwLock` `Trace` impls are the same code, as are
-// the two write-guard `Drop`s. (tc-13)
-// 2026-12-08 gemini: Deduplicated leaf/iter/map/delegate Trace impls in
-// src/trace.rs (and WeakGc/WeakThinGc) and GcMutex/GcRwLock Trace + write-guard
-// Drop impls in src/lock.rs via internal macros.
 macro_rules! impl_acyclic_leaf {
     ($($t:ty),* $(,)?) => {
         $(
@@ -346,24 +321,6 @@ impl_iter_trace!([T: Trace] BinaryHeap<T> => T);
 impl_map_trace!([K: Trace, V: Trace] BTreeMap<K, V> => K, V);
 impl_iter_trace!([T: Trace] BTreeSet<T> => T);
 
-// XCR gemini for gemini: [bug/medium] `Trace` for `HashMap<K, V, S>` and
-// `HashSet<T, S>` omits a `S: Trace` bound, computes `MAY_CYCLE`/`is_acyclic`
-// without `S`, and never traces `self.hasher()`. Safe Rust can store a custom
-// `BuildHasher` containing a `GcRwLock<Option<Gc<...>>>` inside
-// `Gc<HashMap<(), (), EvilHasher>>`, which falsely sets `MAY_CYCLE = false` /
-// `is_acyclic() = true` and hides cyclic edges from the collector, violating
-// `Trace`'s safety contract and leaking cycles. Add `S: Trace`, include
-// `S::MAY_CYCLE` / `self.hasher().is_acyclic()` / `self.hasher().trace(visitor)`,
-// and implement acyclic leaf `Trace` for `std::collections::hash_map::RandomState`,
-// `std::hash::BuildHasherDefault<H>`, and `ahash::RandomState`. (tp-09)
-// 2026-12-08 claude: This can only leak: an edge the collector does not see makes
-// its target a root. Low. The `S: Trace` bound would also make every custom hasher
-// implement `Trace`.
-// Note: `S` (the `BuildHasher`) is intentionally not bounded by `Trace` and is
-// not traced; custom hashers stored in `HashMap`/`HashSet` must not hold cyclic
-// `Gc` references (any hidden edge can only leak, never cause UB).
-// 2026-12-08 gemini: Kept S unbounded on HashMap/HashSet per ruling and documented
-// in src/trace.rs that custom hashers are not traced.
 impl_map_trace!([K: Trace, V: Trace, S] HashMap<K, V, S> => K, V);
 impl_iter_trace!([T: Trace, S] HashSet<T, S> => T);
 impl_map_trace!([K: Trace, V: Trace] ahash::AHashMap<K, V> => K, V);
