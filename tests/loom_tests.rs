@@ -1,0 +1,402 @@
+#![cfg(loom)]
+
+use loom::{
+    model::Builder,
+    sync::{
+        Arc as StdArc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+};
+use std::sync::atomic::{AtomicUsize as HostAtomicUsize, Ordering as HostOrdering};
+use trashpit::{Gc, GcRwLock, Trace, TraceResult, Visitor, collect};
+
+fn bounded(preemptions: usize, f: impl Fn() + Sync + Send + 'static) {
+    let mut b = Builder::new();
+    if b.preemption_bound.is_none() {
+        b.preemption_bound = Some(preemptions);
+    }
+    b.check(f);
+}
+
+struct Node {
+    next: GcRwLock<Option<Gc<Node>>>,
+    drops: StdArc<AtomicUsize>,
+}
+
+impl Node {
+    fn new(drops: StdArc<AtomicUsize>) -> Gc<Self> {
+        Gc::new(Self { next: GcRwLock::new(None), drops })
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+unsafe impl Trace for Node {
+    const MAY_CYCLE: bool = true;
+
+    fn is_acyclic(&self) -> bool {
+        false
+    }
+
+    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
+        self.next.trace(visitor)
+    }
+}
+
+/// Immutable wrapper over a `Gc` (models `Type::Array` / `ValArray`).
+struct Box1<T>(T);
+
+unsafe impl<T: Trace> Trace for Box1<T> {
+    const MAY_CYCLE: bool = T::MAY_CYCLE;
+
+    fn is_acyclic(&self) -> bool {
+        self.0.is_acyclic()
+    }
+
+    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
+        self.0.trace(visitor)
+    }
+}
+
+/// Exhaustively tests the C1/C2 concurrent reference-transfer race:
+/// `M -> (C1, C2)`, `C1 -> C2`, `C2 -> M`, external holder holds `C1`.
+/// Thread 2 clones `C2` out of `C1` and drops `C1` (never touching `M`) while
+/// Thread 1 runs `collect()`. `M` must NEVER be collected while Thread 2 holds `C2`.
+#[test]
+fn loom_c1_c2_reference_transfer() {
+    struct Cell {
+        pair: GcRwLock<Option<(Gc<Box1<Gc<Box1<Gc<Cell>>>>>, Gc<Box1<Gc<Cell>>>)>>,
+        drops: StdArc<AtomicUsize>,
+    }
+    impl Drop for Cell {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    unsafe impl Trace for Cell {
+        const MAY_CYCLE: bool = true;
+        fn is_acyclic(&self) -> bool {
+            false
+        }
+        fn trace(&self, v: &mut Visitor<'_>) -> TraceResult {
+            self.pair.trace(v)
+        }
+    }
+
+    static SCHEDULES: HostAtomicUsize = HostAtomicUsize::new(0);
+    bounded(2, || {
+        SCHEDULES.fetch_add(1, HostOrdering::Relaxed);
+        let drops = StdArc::new(AtomicUsize::new(0));
+        let m = Gc::new(Cell { pair: GcRwLock::new(None), drops: drops.clone() });
+        let c2 = Gc::new(Box1(m.clone()));
+        let c1 = Gc::new(Box1(c2.clone()));
+        *m.pair.write() = Some((c1.clone(), c2.clone()));
+
+        drop(m);
+        drop(c2);
+
+        let t2 = thread::spawn(move || {
+            let c2_live = c1.0.clone();
+            drop(c1);
+            assert!(c2_live.0.pair.read_alive().is_some());
+            drop(c2_live);
+        });
+
+        collect();
+        t2.join().unwrap();
+
+        collect();
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    });
+    assert!(SCHEDULES.load(HostOrdering::Relaxed) > 10);
+}
+
+/// Concurrent `GcRwLock::write` moving a reference out of a cycle while `collect()` runs.
+#[test]
+fn loom_rwlock_move_during_collect() {
+    static SCHEDULES: HostAtomicUsize = HostAtomicUsize::new(0);
+    bounded(2, || {
+        SCHEDULES.fetch_add(1, HostOrdering::Relaxed);
+        let drops = StdArc::new(AtomicUsize::new(0));
+        let a = Node::new(drops.clone());
+        let b = Node::new(drops.clone());
+        *a.next.write() = Some(b.clone());
+        *b.next.write() = Some(a.clone());
+
+        drop(b);
+
+        let t2 = thread::spawn(move || {
+            let taken_b = a.next.write().take().unwrap();
+            drop(a);
+            assert!(taken_b.next.read_alive().is_some());
+            drop(taken_b);
+        });
+
+        collect();
+        t2.join().unwrap();
+
+        collect();
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+    });
+    assert!(SCHEDULES.load(HostOrdering::Relaxed) > 10);
+}
+
+/// `WeakGc::upgrade()` racing with `collect()` on an unreachable self-cycle.
+#[test]
+fn loom_weak_upgrade_vs_collect_dead_cycle() {
+    static UPGRADED: HostAtomicUsize = HostAtomicUsize::new(0);
+    static EXPIRED: HostAtomicUsize = HostAtomicUsize::new(0);
+    loom::model(|| {
+        let drops = StdArc::new(AtomicUsize::new(0));
+        let a = Node::new(drops.clone());
+        *a.next.write() = Some(a.clone());
+        let weak = Gc::downgrade(&a);
+        drop(a);
+
+        let t2 = thread::spawn(move || {
+            match weak.upgrade() {
+                Some(live) => {
+                    UPGRADED.fetch_add(1, HostOrdering::Relaxed);
+                    assert!(live.next.read_alive().is_some());
+                    drop(live);
+                }
+                None => {
+                    EXPIRED.fetch_add(1, HostOrdering::Relaxed);
+                }
+            }
+            drop(weak);
+        });
+
+        collect();
+        t2.join().unwrap();
+
+        collect();
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    });
+    assert!(UPGRADED.load(HostOrdering::Relaxed) > 0);
+    assert!(EXPIRED.load(HostOrdering::Relaxed) > 0);
+}
+
+/// `WeakGc::upgrade()` racing with `collect()` while an external strong ref exists.
+#[test]
+fn loom_weak_upgrade_never_falsely_fails_when_live() {
+    loom::model(|| {
+        let drops = StdArc::new(AtomicUsize::new(0));
+        let a = Node::new(drops.clone());
+        *a.next.write() = Some(a.clone());
+        let a_extra = a.clone();
+        let weak = Gc::downgrade(&a);
+        drop(a_extra);
+
+        let t2 = thread::spawn(move || {
+            let up = weak.upgrade().expect("live WeakGc must never fail to upgrade");
+            assert!(up.next.read_alive().is_some());
+            drop(up);
+            drop(weak);
+        });
+
+        collect();
+        t2.join().unwrap();
+        assert!(a.next.read_alive().is_some());
+        drop(a);
+
+        collect();
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    });
+}
+
+/// Final strong drop racing with `collect()`'s `DFS_PIN`: value must be dropped
+/// exactly once and box deallocated cleanly.
+#[test]
+fn loom_final_drop_vs_dfs_pin() {
+    loom::model(|| {
+        let drops = StdArc::new(AtomicUsize::new(0));
+        let a = Node::new(drops.clone());
+        let a2 = a.clone();
+        drop(a2);
+
+        let t2 = thread::spawn(move || {
+            drop(a);
+        });
+
+        collect();
+        t2.join().unwrap();
+
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    });
+}
+
+/// `Gc::get_mut` racing with another thread dropping the second reference while
+/// `collect()` may also inspect the dirty entry.
+#[test]
+fn loom_get_mut_vs_drop_and_collect() {
+    bounded(2, || {
+        let drops = StdArc::new(AtomicUsize::new(0));
+        let mut a = Node::new(drops.clone());
+        let b = a.clone();
+
+        let t2 = thread::spawn(move || {
+            drop(b);
+            collect();
+        });
+
+        if let Some(m) = Gc::get_mut(&mut a) {
+            let _ = m.next.get_mut();
+        }
+        drop(a);
+        t2.join().unwrap();
+        collect();
+
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    });
+}
+
+/// Unreachable cycle `A -> (A, C)` where Thread 2 concurrently drops the last
+/// external ref to `C` during `collect()`. Neither `A` nor `C` may leak.
+#[test]
+fn loom_cycle_to_concurrently_dropped_reachable_no_leak() {
+    struct PairNode {
+        edges: GcRwLock<Option<(Gc<PairNode>, Gc<Node>)>>,
+        drops: StdArc<AtomicUsize>,
+    }
+    impl Drop for PairNode {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    unsafe impl Trace for PairNode {
+        const MAY_CYCLE: bool = true;
+        fn is_acyclic(&self) -> bool {
+            false
+        }
+        fn trace(&self, v: &mut Visitor<'_>) -> TraceResult {
+            self.edges.trace(v)
+        }
+    }
+
+    bounded(2, || {
+        let drops_a = StdArc::new(AtomicUsize::new(0));
+        let drops_c = StdArc::new(AtomicUsize::new(0));
+        let c = Node::new(drops_c.clone());
+        let a = Gc::new(PairNode { edges: GcRwLock::new(None), drops: drops_a.clone() });
+        *a.edges.write() = Some((a.clone(), c.clone()));
+        drop(a);
+
+        let t2 = thread::spawn(move || {
+            drop(c);
+        });
+
+        collect();
+        t2.join().unwrap();
+
+        collect();
+        assert_eq!(drops_a.load(Ordering::SeqCst), 1);
+        assert_eq!(drops_c.load(Ordering::SeqCst), 1);
+    });
+}
+
+/// Nested boxed `GcRwLock<Box<GcRwLock<...>>>`: Thread 2 concurrently replaces the
+/// outer `Box` while `collect()` runs DFS and validation.
+#[test]
+fn loom_nested_boxed_lock_replace_during_collect() {
+    struct Nested {
+        outer: GcRwLock<Box<GcRwLock<Option<Gc<Nested>>>>>,
+        drops: StdArc<AtomicUsize>,
+    }
+    impl Drop for Nested {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    unsafe impl Trace for Nested {
+        const MAY_CYCLE: bool = true;
+        fn is_acyclic(&self) -> bool {
+            false
+        }
+        fn trace(&self, v: &mut Visitor<'_>) -> TraceResult {
+            self.outer.trace(v)
+        }
+    }
+
+    bounded(2, || {
+        let drops = StdArc::new(AtomicUsize::new(0));
+        let a = Gc::new(Nested {
+            outer: GcRwLock::new(Box::new(GcRwLock::new(None))),
+            drops: drops.clone(),
+        });
+        *a.outer.read().write() = Some(a.clone());
+        let a_extra = a.clone();
+        drop(a_extra);
+
+        let t2 = thread::spawn(move || {
+            let new_inner = Box::new(GcRwLock::new(Some(a.clone())));
+            *a.outer.write() = new_inner;
+            assert!(a.outer.read().read_alive().is_some());
+            drop(a);
+        });
+
+        collect();
+        t2.join().unwrap();
+
+        collect();
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    });
+}
+
+/// Two-node cycle `A <-> B` where `A` is externally held and `B` has a `WeakGc`:
+/// Thread 2 upgrades `WeakGc<B>` while `collect()` runs; `WeakGc<B>::upgrade()`
+/// must NEVER return `None`, even if `DYING` is tentatively set and rolled back.
+#[test]
+fn loom_weak_upgrade_tentative_dying_rollback() {
+    bounded(2, || {
+        let drops = StdArc::new(AtomicUsize::new(0));
+        let a = Node::new(drops.clone());
+        let b = Node::new(drops.clone());
+        *a.next.write() = Some(b.clone());
+        *b.next.write() = Some(a.clone());
+        let weak_b = Gc::downgrade(&b);
+        drop(b);
+
+        let t2 = thread::spawn(move || {
+            let live_b = weak_b.upgrade().expect("live B must never fail upgrade");
+            assert!(live_b.next.read_alive().is_some());
+            drop(live_b);
+            drop(weak_b);
+        });
+
+        collect();
+        t2.join().unwrap();
+        assert!(a.next.read_alive().is_some());
+        drop(a);
+
+        collect();
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+    });
+}
+
+/// Two threads calling `collect()` concurrently after one drops a dead cycle:
+/// whichever returns from `collect()` MUST observe `drops == 1` (Phase 3 awaited).
+#[test]
+fn loom_two_concurrent_collectors_await_phase3() {
+    bounded(2, || {
+        let drops = StdArc::new(AtomicUsize::new(0));
+        let a = Node::new(drops.clone());
+        *a.next.write() = Some(a.clone());
+        drop(a);
+
+        let d2 = drops.clone();
+        let t2 = thread::spawn(move || {
+            collect();
+            assert_eq!(d2.load(Ordering::SeqCst), 1);
+        });
+
+        collect();
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        t2.join().unwrap();
+    });
+}

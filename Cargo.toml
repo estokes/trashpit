@@ -1,0 +1,31 @@
+[package]
+name = "trashpit"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Thread-safe cycle-collecting reference-counted pointers with cooperative locks"
+
+[features]
+default = []
+arcstr = ["dep:arcstr"]
+arrayvec = ["dep:arrayvec"]
+bytes = ["dep:bytes"]
+compact_str = ["dep:compact_str"]
+smallvec = ["dep:smallvec"]
+
+[dependencies]
+ahash = "0.8"
+arcstr = { version = "1", optional = true }
+arrayvec = { version = "0.7", optional = true }
+bytes = { version = "1", optional = true }
+compact_str = { version = "0.9", optional = true }
+smallvec = { version = "1", optional = true }
+
+[target.'cfg(not(loom))'.dependencies]
+parking_lot = "0.12"
+
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
