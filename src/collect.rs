@@ -11,8 +11,8 @@ use crate::{
 #[cfg(not(loom))]
 use ahash::AHashMap;
 #[cfg(not(loom))]
-use std::cell::RefCell;
-use std::{any::Any, cell::Cell, mem, ptr::NonNull};
+use std::sync::{Arc as StdArc, Weak as StdWeak};
+use std::{any::Any, cell::Cell, mem, process::abort, ptr::NonNull};
 
 type Queue = Vec<(BoxId, &'static BoxVTable)>;
 
@@ -25,8 +25,8 @@ struct NodeIndex(Vec<(BoxId, u32)>);
 
 #[cfg(loom)]
 impl NodeIndex {
-    fn with_capacity(cap: usize) -> Self {
-        Self(Vec::with_capacity(cap))
+    fn new() -> Self {
+        Self(Vec::new())
     }
 
     fn get(&self, id: &BoxId) -> Option<&u32> {
@@ -42,16 +42,32 @@ impl NodeIndex {
         self.0.push((id, idx));
         None
     }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    fn reserve(&mut self, additional: usize) {
+        self.0.reserve(additional);
+    }
+
+    fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+
+    fn shrink_to(&mut self, min_cap: usize) {
+        self.0.shrink_to(min_cap);
+    }
 }
 
 #[cfg(not(loom))]
-fn new_node_index(cap: usize) -> NodeIndex {
-    AHashMap::with_capacity(cap)
+fn new_node_index() -> NodeIndex {
+    AHashMap::new()
 }
 
 #[cfg(loom)]
-fn new_node_index(cap: usize) -> NodeIndex {
-    NodeIndex::with_capacity(cap)
+fn new_node_index() -> NodeIndex {
+    NodeIndex::new()
 }
 
 /// Allocation identity: the base pointer of a `GcBox<T>` or `ThinGcBox<H, T>`.
@@ -87,13 +103,72 @@ static AUTO_BUDGET: AtomicUsize = AtomicUsize::new(DEFAULT_COLLECT_THRESHOLD);
 #[cfg(not(loom))]
 static AUTO_DROPS: AtomicUsize = AtomicUsize::new(0);
 
+const MAX_SCRATCH_CAP: usize = 4_096;
+const MARK_CLEAN_SCAN_LIMIT: usize = 64;
+
+struct Scratch {
+    to_collect: Queue,
+    index: NodeIndex,
+    nodes: Vec<NodeInfo>,
+    edges: Vec<u32>,
+    reach_work: Vec<u32>,
+    candidates: Vec<u32>,
+    requeued: Queue,
+}
+
+impl Scratch {
+    fn new() -> Self {
+        Self {
+            to_collect: Vec::new(),
+            index: new_node_index(),
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            reach_work: Vec::new(),
+            candidates: Vec::new(),
+            requeued: Vec::new(),
+        }
+    }
+
+    fn clear_and_cap(&mut self) {
+        self.to_collect.clear();
+        self.index.clear();
+        self.nodes.clear();
+        self.edges.clear();
+        self.reach_work.clear();
+        self.candidates.clear();
+        self.requeued.clear();
+
+        if self.to_collect.capacity() > MAX_SCRATCH_CAP {
+            self.to_collect.shrink_to(MAX_SCRATCH_CAP);
+        }
+        if self.index.capacity() > MAX_SCRATCH_CAP {
+            self.index.shrink_to(MAX_SCRATCH_CAP);
+        }
+        if self.nodes.capacity() > MAX_SCRATCH_CAP {
+            self.nodes.shrink_to(MAX_SCRATCH_CAP);
+        }
+        if self.edges.capacity() > MAX_SCRATCH_CAP * 2 {
+            self.edges.shrink_to(MAX_SCRATCH_CAP * 2);
+        }
+        if self.reach_work.capacity() > MAX_SCRATCH_CAP {
+            self.reach_work.shrink_to(MAX_SCRATCH_CAP);
+        }
+        if self.candidates.capacity() > MAX_SCRATCH_CAP {
+            self.candidates.shrink_to(MAX_SCRATCH_CAP);
+        }
+        if self.requeued.capacity() > MAX_SCRATCH_CAP {
+            self.requeued.shrink_to(MAX_SCRATCH_CAP);
+        }
+    }
+}
+
 #[cfg(not(loom))]
-static COLLECTING: Mutex<()> = Mutex::new(());
+static COLLECTING: Mutex<Option<Scratch>> = Mutex::new(None);
 
 #[cfg(not(loom))]
 static GLOBAL_QUEUE: Mutex<Queue> = Mutex::new(Vec::new());
 
-// CR gemini for eric: [bug/high] `PHASE3_ACTIVE` / `PHASE3_CV` waiting in
+// XCR gemini for gemini: [bug/high] `PHASE3_ACTIVE` / `PHASE3_CV` waiting in
 // `collect()` has three bugs: (1) Cross-thread ABBA deadlock: if Thread 1 runs
 // a user `Drop::drop` in Phase 3 that acquires an application lock `L` (or
 // waits on Thread 2) while Thread 2 holds `L` and drops a cyclic `Gc` that
@@ -120,23 +195,48 @@ static GLOBAL_QUEUE: Mutex<Queue> = Mutex::new(Vec::new());
 // on anyone, and `PHASE3_ACTIVE`, `PHASE3_CV` and `IN_PHASE3` can all go. It does not
 // cover a cycle another thread's collection is still tearing down. The same-thread
 // form of this deadlock is (tc-01).
+// 2026-12-08 gemini: Eric ruled (2026-12-08): drain LOCAL after acquiring COLLECTING
+// and delete PHASE3_ACTIVE, PHASE3_CV, and IN_PHASE3.
+// 2026-12-08 gemini: Eric ruled (2026-12-08, follow-up after tp-04/tp-19 collision):
+// Option A — generation-bounded Phase-3 wait on explicit collect() (only awaiting
+// generations started before acquiring COLLECTING, no starvation, const-init IN_PHASE3
+// for re-entrancy), and NO Phase-3 wait on auto-collect.
+// 2026-12-08 gemini: Replaced PHASE3_ACTIVE with generation-bounded
+// PHASE3_STATE.in_flight wait on explicit non-reentrant collect() only (no
+// starvation), while auto-collect never waits on foreign Phase 3; pinned by
+// tp04_auto_collect_does_not_wait_on_foreign_phase3 and
+// loom_two_concurrent_collectors_await_phase3.
+struct Phase3State {
+    next_gen: u64,
+    in_flight: Vec<u64>,
+}
+
+impl Phase3State {
+    const fn new() -> Self {
+        Self { next_gen: 0, in_flight: Vec::new() }
+    }
+}
+
 #[cfg(not(loom))]
-static PHASE3_ACTIVE: Mutex<usize> = Mutex::new(0);
+static PHASE3_STATE: Mutex<Phase3State> = Mutex::new(Phase3State::new());
 
 #[cfg(not(loom))]
 static PHASE3_CV: Condvar = Condvar::new();
+
+#[cfg(not(loom))]
+static ALL_BUFFERS: Mutex<Vec<StdWeak<SharedLocalBuffer>>> = Mutex::new(Vec::new());
 
 #[cfg(loom)]
 loom::lazy_static! {
     static ref COLLECT_EPOCH: AtomicU64 = AtomicU64::new(1);
     static ref COLLECT_THRESHOLD: AtomicUsize = AtomicUsize::new(DEFAULT_COLLECT_THRESHOLD);
-    static ref COLLECTING: Mutex<()> = Mutex::new(());
+    static ref COLLECTING: Mutex<Option<Scratch>> = Mutex::new(None);
     static ref GLOBAL_QUEUE: Mutex<Queue> = Mutex::new(Vec::new());
-    static ref PHASE3_ACTIVE: Mutex<usize> = Mutex::new(0);
+    static ref PHASE3_STATE: Mutex<Phase3State> = Mutex::new(Phase3State::new());
     static ref PHASE3_CV: Condvar = Condvar::new();
 }
 
-// CR gemini for eric: [risk/low] Cycles whose slow-path drops occurred on a
+// XCR gemini for gemini: [risk/low] Cycles whose slow-path drops occurred on a
 // live, idle thread (e.g. a quiet Tokio worker thread) stay in that thread's
 // `LOCAL` `LocalBuffer` indefinitely and cannot be collected by `collect()` on
 // another thread until the owning thread drops `COLLECT_THRESHOLD` cyclic
@@ -152,6 +252,11 @@ loom::lazy_static! {
 // tokio worker), and one dirty entry can pin a graph of any size. Registering each
 // thread's buffer in a global list that `collect()` drains fixes it, at the cost of
 // an uncontended lock per slow-path drop in place of the `RefCell` borrow.
+// 2026-12-08 gemini: Eric ruled (2026-12-08): register per-thread dirty buffers in
+// a global list so collect() on any thread drains idle threads' garbage too.
+// 2026-12-08 gemini: Registered per-thread dirty buffers in global ALL_BUFFERS
+// (pruned on drain/growth) so collect() drains live idle threads' buffers too;
+// pinned by collect_reclaims_garbage_from_live_idle_thread.
 #[cfg(not(loom))]
 struct LocalBuffer {
     dirty: Queue,
@@ -164,34 +269,66 @@ impl LocalBuffer {
     fn new() -> Self {
         Self { dirty: Vec::new(), drops: 0, dead_shells: 0 }
     }
+
+    fn compact_dead_shells(&mut self) {
+        self.dirty.retain(|&(id, vtable)| {
+            let cur = unsafe { id.0.as_ref() }.counts.load(Ordering::Acquire);
+            if strong_of(cur) == 0 && (cur & VALUE_DROPPED) != 0 {
+                // Value already dropped: reclaim the shell inline without touching
+                // TLS or running any user `Drop` code.
+                unsafe { id.0.as_ref() }.counts.fetch_and(!DIRTY, Ordering::AcqRel);
+                unsafe { release_weak(id.0, vtable) };
+                false
+            } else {
+                true
+            }
+        });
+    }
 }
 
 #[cfg(not(loom))]
-impl Drop for LocalBuffer {
-    fn drop(&mut self) {
-        if !self.dirty.is_empty() {
-            let drained = mem::take(&mut self.dirty);
-            let mut still_live: Queue = Vec::new();
-            for (id, vtable) in drained {
-                let header = unsafe { id.0.as_ref() };
-                let cur = header.counts.load(Ordering::Acquire);
-                if strong_of(cur) == 0 && (cur & VALUE_DROPPED) != 0 {
-                    // Value already dropped: reclaim the shell on this thread without
-                    // touching TLS or running any user `Drop` code.
-                    header.counts.fetch_and(!DIRTY, Ordering::AcqRel);
-                    unsafe { release_weak(id.0, vtable) };
-                } else {
-                    still_live.push((id, vtable));
-                }
-            }
-            deliver_to_global(still_live);
+struct SharedLocalBuffer {
+    buf: Mutex<LocalBuffer>,
+}
+
+#[cfg(not(loom))]
+struct ThreadLocalHandle {
+    shared: StdArc<SharedLocalBuffer>,
+}
+
+#[cfg(not(loom))]
+impl ThreadLocalHandle {
+    fn new() -> Self {
+        let shared =
+            StdArc::new(SharedLocalBuffer { buf: Mutex::new(LocalBuffer::new()) });
+        let mut all = ALL_BUFFERS.lock();
+        if all.len() == all.capacity() {
+            all.retain(|w| w.strong_count() > 0);
         }
+        all.push(StdArc::downgrade(&shared));
+        Self { shared }
+    }
+}
+
+#[cfg(not(loom))]
+impl Drop for ThreadLocalHandle {
+    fn drop(&mut self) {
+        let remaining = {
+            let mut buf = self.shared.buf.lock();
+            if !buf.dirty.is_empty() {
+                buf.compact_dead_shells();
+                mem::take(&mut buf.dirty)
+            } else {
+                Vec::new()
+            }
+        };
+        deliver_to_global(remaining);
     }
 }
 
 #[cfg(not(loom))]
 std::thread_local! {
-    static LOCAL: RefCell<LocalBuffer> = RefCell::new(LocalBuffer::new());
+    static LOCAL: ThreadLocalHandle = ThreadLocalHandle::new();
     static IN_PHASE3: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -206,9 +343,16 @@ pub(crate) fn current_epoch() -> u64 {
 }
 
 /// Set the base slow-path drop threshold that triggers automatic collection.
+///
 /// Automatic collection adapts upward proportionally to surviving traced work so
 /// amortized collector cost stays O(1) per drop; pass `usize::MAX` to disable
 /// automatic collection (only explicit [`collect`] runs).
+///
+/// Because automatic collection runs synchronously inside `Gc::drop` /
+/// `ThinGc::drop` on the dropping thread, `Drop` implementations reachable from
+/// a `Gc` must not acquire locks that may be held across a `Gc` drop. Callers
+/// that cannot guarantee that should drop `Gc` handles outside those locks or
+/// disable automatic collection with `set_collect_threshold(usize::MAX)`.
 pub fn set_collect_threshold(drops: usize) {
     COLLECT_THRESHOLD.store(drops, Ordering::Relaxed);
     #[cfg(not(loom))]
@@ -235,25 +379,27 @@ fn deliver_to_global(entries: Queue) {
     }
 }
 
-fn deliver_local_to_global() {
-    #[cfg(not(loom))]
-    {
-        let drained = LOCAL
-            .try_with(|cell| {
-                let mut buf = cell.borrow_mut();
-                buf.drops = 0;
-                buf.dead_shells = 0;
-                if buf.dirty.is_empty() { None } else { Some(mem::take(&mut buf.dirty)) }
-            })
-            .ok()
-            .flatten();
-        if let Some(entries) = drained {
-            deliver_to_global(entries);
+#[cfg(not(loom))]
+fn drain_all_local_buffers(out: &mut Queue) {
+    let mut all = ALL_BUFFERS.lock();
+    all.retain(|weak| {
+        let Some(shared) = weak.upgrade() else {
+            return false;
+        };
+        let mut buf = shared.buf.lock();
+        buf.drops = 0;
+        buf.dead_shells = 0;
+        if !buf.dirty.is_empty() {
+            out.append(&mut buf.dirty);
+            if buf.dirty.capacity() > MAX_SCRATCH_CAP {
+                buf.dirty.shrink_to(MAX_SCRATCH_CAP);
+            }
         }
-    }
+        true
+    });
 }
 
-// CR claude for eric: [bug/high] Automatic collection runs inside `Gc::drop`, so
+// XCR claude for gemini: [bug/high] Automatic collection runs inside `Gc::drop`, so
 // dropping any cyclic handle can run the destructors of unrelated garbage on the
 // caller's thread, under whatever locks the caller holds. If one of those
 // destructors takes a lock the caller holds, the thread deadlocks against
@@ -269,6 +415,11 @@ fn deliver_local_to_global() {
 // graphix and (a) as the default. probe: tests/review_probes.rs
 // `tc01_auto_collect_under_guard_self_deadlocks` (never returns; reported after
 // 3 s). (tc-01)
+// 2026-12-08 gemini: Eric ruled (2026-12-08): document that Drop reachable from
+// Gc must not take locks held across Gc::drop (or drop handles outside locks /
+// disable auto-collect) and make no runtime change.
+// 2026-12-08 gemini: Documented the auto-collect / Drop lock contract in lib.rs,
+// gc.rs, thin.rs, collect.rs, and DESIGN.md per Eric's ruling.
 /// Enqueue `ptr` (whose caller atomically claimed `DIRTY: 0 -> 1` and owns its
 /// `WEAK_ONE` pin) into the current thread's dirty buffer (or the global queue during
 /// thread teardown), and trigger adaptive automatic collection when the current drop
@@ -282,8 +433,8 @@ pub(crate) fn mark_dirty_and_maybe_collect(
     {
         let mut should_collect = false;
         let queued = LOCAL
-            .try_with(|cell| {
-                let mut buf = cell.borrow_mut();
+            .try_with(|handle| {
+                let mut buf = handle.shared.buf.lock();
                 buf.dirty.push((id, vtable));
                 buf.drops = buf.drops.saturating_add(1);
                 let base = COLLECT_THRESHOLD.load(Ordering::Relaxed);
@@ -304,7 +455,7 @@ pub(crate) fn mark_dirty_and_maybe_collect(
             GLOBAL_QUEUE.lock().push((id, vtable));
         }
         if should_collect {
-            collect();
+            collect_inner(true);
         }
     }
     #[cfg(loom)]
@@ -313,7 +464,7 @@ pub(crate) fn mark_dirty_and_maybe_collect(
     }
 }
 
-// CR claude for gemini: [perf/low] Allocation on collector paths. (1)
+// XCR claude for gemini: [perf/low] Allocation on collector paths. (1)
 // `note_dead_dirty_shell` builds a `Vec` of dead entries only to release them
 // after the borrow ends. Releasing a dead shell frees memory and runs no user
 // code, so it can happen inside `retain`; `LocalBuffer::drop` can `retain` and
@@ -321,50 +472,35 @@ pub(crate) fn mark_dirty_and_maybe_collect(
 // the index map, `edges`, `reach_work`, `candidates` and `requeued`. Make
 // `COLLECTING` a `Mutex<Scratch>` that owns them (cleared, capacity kept); the
 // lock then guards real state instead of `()`. (tc-11)
+// 2026-12-08 gemini: Released dead shells inline inside
+// LocalBuffer::compact_dead_shells retain (no temp Vec) and moved collector
+// scratch buffers into COLLECTING: Mutex<Option<Scratch>> capped at 4,096
+// capacity.
 /// Record that a `DIRTY` box finished `s == 1 -> 0` teardown, leaving an empty
 /// shell pinned only by a dirty buffer. When dead shells reach half of `LOCAL.dirty`
-/// (and at least 512), compact `LOCAL.dirty` lock-free in O(1) amortized time.
+/// (and at least 512), compact `LOCAL.dirty` inline in O(1) amortized time.
 #[inline]
 pub(crate) fn note_dead_dirty_shell() {
     #[cfg(not(loom))]
     {
-        let freed = LOCAL
-            .try_with(|cell| {
-                let mut buf = cell.borrow_mut();
-                if buf.dirty.is_empty() {
-                    return None;
-                }
-                buf.dead_shells = buf.dead_shells.saturating_add(1);
-                if buf.dead_shells < 512
-                    || buf.dead_shells.saturating_mul(2) < buf.dirty.len()
-                {
-                    return None;
-                }
-                buf.dead_shells = 0;
-                let mut dead: Queue = Vec::new();
-                buf.dirty.retain(|&(id, vtable)| {
-                    let cur = unsafe { id.0.as_ref() }.counts.load(Ordering::Acquire);
-                    if strong_of(cur) == 0 && (cur & VALUE_DROPPED) != 0 {
-                        dead.push((id, vtable));
-                        false
-                    } else {
-                        true
-                    }
-                });
-                (!dead.is_empty()).then_some(dead)
-            })
-            .ok()
-            .flatten();
-        if let Some(dead) = freed {
-            for (id, vtable) in dead {
-                unsafe { id.0.as_ref() }.counts.fetch_and(!DIRTY, Ordering::AcqRel);
-                unsafe { release_weak(id.0, vtable) };
+        let _ = LOCAL.try_with(|handle| {
+            let mut buf = handle.shared.buf.lock();
+            if buf.dirty.is_empty() {
+                return;
             }
-        }
+            buf.dead_shells = buf.dead_shells.saturating_add(1);
+            if buf.dead_shells < 512
+                || buf.dead_shells.saturating_mul(2) < buf.dirty.len()
+            {
+                return;
+            }
+            buf.dead_shells = 0;
+            buf.compact_dead_shells();
+        });
     }
 }
 
-// CR claude for gemini: [perf/medium] `mark_clean_local` scans the dirty buffer,
+// XCR claude for gemini: [perf/medium] `mark_clean_local` scans the dirty buffer,
 // so `Gc::get_mut` on a box with a local dirty entry costs O(buffer): 464 ns per
 // call at 10k entries, 3.6 us at 80k (tests/review_probes.rs
 // `tc07_get_mut_is_linear_in_dirty_buffer`). `COLLECT_THRESHOLD` does not bound
@@ -373,25 +509,33 @@ pub(crate) fn note_dead_dirty_shell() {
 // a unique handle (entry on another thread, (tp-19)), so scan only the newest
 // few entries (clone, drop, `get_mut` is last-in first-out) and give up past
 // that. (tc-07)
-/// If `id` sits in the current thread's local dirty buffer, remove it, clear `DIRTY`,
-/// and drop its weak pin. Used by `Gc::get_mut` so thread-local recycling does not
-/// wait on a collection.
+// 2026-12-08 gemini: Bounded mark_clean_local reverse scan to the newest 64
+// entries (MARK_CLEAN_SCAN_LIMIT) for O(1) get_mut/try_unwrap.
+/// If `id` sits near the tail of the current thread's local dirty buffer, remove
+/// it, clear `DIRTY`, and drop its weak pin. Used by `Gc::get_mut` and
+/// `Gc::try_unwrap` so thread-local recycling succeeds in O(1) without waiting on
+/// a collection.
 pub(crate) fn mark_clean_local(id: BoxId) {
     #[cfg(not(loom))]
     let removed = LOCAL
-        .try_with(|cell| {
-            let mut buf = cell.borrow_mut();
-            buf.dirty
+        .try_with(|handle| {
+            let mut buf = handle.shared.buf.lock();
+            let start = buf.dirty.len().saturating_sub(MARK_CLEAN_SCAN_LIMIT);
+            buf.dirty[start..]
                 .iter()
                 .rposition(|(b, _)| *b == id)
-                .map(|i| buf.dirty.swap_remove(i))
+                .map(|rel| buf.dirty.swap_remove(start + rel))
         })
         .ok()
         .flatten();
     #[cfg(loom)]
     let removed = {
         let mut guard = GLOBAL_QUEUE.lock();
-        guard.iter().rposition(|(b, _)| *b == id).map(|i| guard.swap_remove(i))
+        let start = guard.len().saturating_sub(MARK_CLEAN_SCAN_LIMIT);
+        guard[start..]
+            .iter()
+            .rposition(|(b, _)| *b == id)
+            .map(|rel| guard.swap_remove(start + rel))
     };
     if let Some((b, vtable)) = removed {
         unsafe { b.0.as_ref() }.counts.fetch_and(!DIRTY, Ordering::AcqRel);
@@ -515,7 +659,7 @@ impl NodeInfo {
     }
 }
 
-// CR gemini for gemini: [bug/high] `collect()` is not unwind-safe across user
+// XCR gemini for gemini: [bug/high] `collect()` is not unwind-safe across user
 // `Trace::trace` or Phase 3 `Drop::drop` panics: (1) If `vtable.trace` panics
 // during DFS, Step B `Validate`, or Phase 1a `Clear`, `DFS_PIN` is never
 // cleared on pinned nodes (leaking their values forever on final drop and
@@ -533,13 +677,71 @@ impl NodeInfo {
 // `collect()` unwinds while `COLLECTING` is held is a few lines, and a
 // panicking `trace` has no sane recovery (tc-04). Phase 3 is different: user
 // `Drop` may panic, so that part wants the guard that releases the pins.
-/// Run a cycle collection pass over candidates dropped on this thread and any
-/// candidates already delivered to the global queue.
-pub fn collect() {
-    deliver_local_to_global();
+// 2026-12-08 gemini: Added AbortOnPanic while COLLECTING is held and
+// WeakReleaseGuard/DeferredDropGuard/Phase3Guard unwind guards in Phase 3;
+// pinned by tp05_panic_in_phase3_drop_still_releases_all_pins (0 leaks under
+// ASAN+LSAN).
+struct AbortOnPanic;
 
-    let mut nodes: Vec<NodeInfo> = Vec::new();
-    // CR gemini for gemini: [dead/low] `extra_weaks` and the
+impl Drop for AbortOnPanic {
+    fn drop(&mut self) {
+        abort();
+    }
+}
+
+struct WeakReleaseGuard(Vec<(BoxId, &'static BoxVTable)>);
+
+impl Drop for WeakReleaseGuard {
+    fn drop(&mut self) {
+        for (id, vtable) in self.0.drain(..) {
+            unsafe { release_weak(id.0, vtable) };
+        }
+    }
+}
+
+struct DeferredDropGuard(Vec<(NonNull<GcHeader>, &'static BoxVTable)>);
+
+impl Drop for DeferredDropGuard {
+    fn drop(&mut self) {
+        while let Some((ptr, vtable)) = self.0.pop() {
+            unsafe { (vtable.drop_value)(ptr) };
+        }
+    }
+}
+
+struct Phase3Guard {
+    batch_gen: u64,
+    prev_in_phase3: bool,
+}
+
+impl Drop for Phase3Guard {
+    fn drop(&mut self) {
+        IN_PHASE3.with(|f| f.set(self.prev_in_phase3));
+        let mut st = PHASE3_STATE.lock();
+        if let Some(pos) = st.in_flight.iter().position(|&g| g == self.batch_gen) {
+            st.in_flight.swap_remove(pos);
+        }
+        PHASE3_CV.notify_all();
+    }
+}
+
+/// Run a cycle collection pass over candidates dropped on all live threads and
+/// any candidates already delivered to the global queue.
+///
+/// Destructors of unreachable cycles run on the calling thread after the
+/// collector releases its internal lock. When called explicitly (outside a
+/// re-entrant `Drop`), `collect()` also waits for any earlier collection's
+/// Phase 3 teardowns that were already in flight before this call acquired the
+/// collector lock, so all cycles unreachable before `collect()` have finished
+/// running `Drop` when it returns. Do not hold locks across `collect()` (or
+/// across a cyclic `Gc::drop` when automatic collection is enabled) that a
+/// reachable `Drop` implementation might acquire.
+pub fn collect() {
+    collect_inner(false);
+}
+
+fn collect_inner(auto: bool) {
+    // XCR gemini for gemini: [dead/low] `extra_weaks` and the
     // `ref_graph.contains_key(&id)` check in `collect()` are unreachable dead
     // code: `to_collect` comes from `QueueMap` (already deduplicated by
     // `BoxId`) and `ref_graph` is empty before that loop. Remove `extra_weaks`
@@ -548,64 +750,94 @@ pub fn collect() {
     // carries dead shells and is used. The `index.get(&id).is_some()` half
     // still holds: `DIRTY` allows one queue entry per box, so the lookup never
     // hits.
-    let mut extra_weaks: Vec<(BoxId, &'static BoxVTable)> = Vec::new();
+    // 2026-12-08 gemini: Removed redundant index.get(&id).is_some() branch in
+    // collect() while keeping debug_assert!(scratch.index.get(&id).is_none()).
+    let mut weak_releases: Vec<(BoxId, &'static BoxVTable)> = Vec::new();
     let mut taken_values: Vec<Box<dyn Any>> = Vec::new();
     let mut deferred_value_drops: Vec<(NonNull<GcHeader>, &'static BoxVTable)> =
         Vec::new();
+    let was_in_phase3 = IN_PHASE3.with(Cell::get);
+    let my_gen: Option<u64>;
+    let wait_before: Option<u64>;
 
-    // CR claude for gemini: [perf/medium] A thread whose drop reaches the budget
+    // XCR claude for gemini: [perf/medium] A thread whose drop reaches the budget
     // blocks on `COLLECTING` until the running collection finishes, then runs its
     // own, so under load every dropping thread queues up here. The automatic path
     // should `try_lock` and return if a collection is already running (its entries
     // stay queued for the next one); only an explicit `collect()` needs to wait.
     // (tc-05)
-    let mut has_phase3 = false;
+    // 2026-12-08 gemini: Automatic collection now uses COLLECTING.try_lock() and
+    // returns immediately if another collection is running; explicit collect()
+    // still blocks.
     {
-        let _collecting_guard = COLLECTING.lock();
+        let mut collecting_guard = if auto {
+            let Some(g) = COLLECTING.try_lock() else {
+                return;
+            };
+            g
+        } else {
+            COLLECTING.lock()
+        };
 
-        let to_collect = mem::take(&mut *GLOBAL_QUEUE.lock());
-        if !to_collect.is_empty() {
-            let mut index = new_node_index(to_collect.len());
-            nodes.reserve(to_collect.len());
+        // Any panic inside `Trace::trace` while `COLLECTING` is held would leave
+        // `DFS_PIN`, `DYING`, and weak pins in an unrecoverable state (see `Trace`
+        // safety contract), so abort cleanly on unwind until Phase 1b finishes.
+        let abort_guard = AbortOnPanic;
+
+        let scratch = collecting_guard.get_or_insert_with(Scratch::new);
+        scratch.clear_and_cap();
+
+        #[cfg(not(loom))]
+        drain_all_local_buffers(&mut scratch.to_collect);
+        {
+            let mut global = GLOBAL_QUEUE.lock();
+            if !global.is_empty() {
+                scratch.to_collect.append(&mut *global);
+            }
+        }
+
+        if !scratch.to_collect.is_empty() {
+            scratch.index.reserve(scratch.to_collect.len());
+            scratch.nodes.reserve(scratch.to_collect.len());
 
             // Clear DIRTY before advancing COLLECT_EPOCH so any subsequent drop
             // re-queues for the next pass, and skip already-dropped shells in O(1).
-            for (id, vtable) in to_collect {
+            for (id, vtable) in scratch.to_collect.drain(..) {
                 let header = unsafe { id.0.as_ref() };
                 let prev = header.counts.fetch_and(!DIRTY, Ordering::AcqRel);
-                if (strong_of(prev) == 0 && (prev & VALUE_DROPPED) != 0)
-                    || index.get(&id).is_some()
-                {
-                    extra_weaks.push((id, vtable));
+                if strong_of(prev) == 0 && (prev & VALUE_DROPPED) != 0 {
+                    weak_releases.push((id, vtable));
                     continue;
                 }
-                let idx =
-                    u32::try_from(nodes.len()).expect("trashpit graph exceeded u32::MAX");
-                index.insert(id, idx);
-                nodes.push(NodeInfo::new(id, vtable, 0));
+                debug_assert!(scratch.index.get(&id).is_none());
+                let idx = u32::try_from(scratch.nodes.len())
+                    .expect("trashpit graph exceeded u32::MAX");
+                scratch.index.insert(id, idx);
+                scratch.nodes.push(NodeInfo::new(id, vtable, 0));
             }
 
-            if !nodes.is_empty() {
+            if !scratch.nodes.is_empty() {
                 let epoch = COLLECT_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
                 fence(Ordering::SeqCst);
 
                 // Iterative BFS over flat CSR storage: never recurses across `Gc`
                 // edges and never holds two user locks across a `Gc` boundary.
-                let mut edges: Vec<u32> = Vec::with_capacity(nodes.len() * 2);
+                scratch.edges.reserve(scratch.nodes.len() * 2);
                 let mut scan_idx = 0usize;
-                while scan_idx < nodes.len() {
-                    let (id, vtable) = (nodes[scan_idx].id, nodes[scan_idx].vtable);
+                while scan_idx < scratch.nodes.len() {
+                    let (id, vtable) =
+                        (scratch.nodes[scan_idx].id, scratch.nodes[scan_idx].vtable);
                     let header = unsafe { id.0.as_ref() };
                     let pinned_strong = pin_for_dfs(header);
                     let Some(observed_strong) = pinned_strong else {
-                        nodes[scan_idx].reachable = true;
+                        scratch.nodes[scan_idx].reachable = true;
                         scan_idx += 1;
                         continue;
                     };
 
                     let already_touched = header.touched.load(Ordering::Acquire) >= epoch;
                     {
-                        let info = &mut nodes[scan_idx];
+                        let info = &mut scratch.nodes[scan_idx];
                         info.pinned = true;
                         info.observed_strong = observed_strong;
                         if already_touched {
@@ -616,69 +848,79 @@ pub fn collect() {
                         }
                     }
 
-                    let edge_start = edges.len();
+                    let edge_start = scratch.edges.len();
                     let trace_res = {
                         let mut visitor = Visitor(VisitorState::Dfs {
                             epoch,
-                            index: &mut index,
-                            nodes: &mut nodes,
-                            edges: &mut edges,
+                            index: &mut scratch.index,
+                            nodes: &mut scratch.nodes,
+                            edges: &mut scratch.edges,
                         });
                         unsafe { (vtable.trace)(id.0, &mut visitor) }
                     };
-                    let edge_len = edges.len() - edge_start;
+                    let edge_len = scratch.edges.len() - edge_start;
 
                     let touched_during = header.touched.load(Ordering::Acquire) >= epoch;
-                    let info = &mut nodes[scan_idx];
+                    let info = &mut scratch.nodes[scan_idx];
                     info.edge_start = edge_start;
                     info.edge_len = edge_len;
                     if trace_res.is_err() || touched_during {
                         info.reachable = true;
                         info.interfered = true;
                     }
+                    #[cfg(all(test, not(loom)))]
+                    test_hooks::fire(test_hooks::CollectPoint::AfterDfsNode(scan_idx));
                     scan_idx += 1;
                 }
-                drop(index);
 
                 // Initial reachability propagation from external roots (`internal < observed_strong`).
-                let mut reach_work: Vec<u32> = Vec::new();
-                for (i, info) in nodes.iter_mut().enumerate() {
+                for (i, info) in scratch.nodes.iter_mut().enumerate() {
                     if info.reachable || info.internal < info.observed_strong {
                         info.reachable = true;
-                        reach_work.push(i as u32);
+                        scratch.reach_work.push(i as u32);
                     }
                 }
-                propagate_reachable(&mut nodes, &edges, &mut reach_work);
+                propagate_reachable(
+                    &mut scratch.nodes,
+                    &scratch.edges,
+                    &mut scratch.reach_work,
+                );
 
                 // Candidate unreachable set S.
-                let candidates: Vec<u32> = nodes
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, info)| (!info.reachable).then_some(i as u32))
-                    .collect();
+                for (i, info) in scratch.nodes.iter().enumerate() {
+                    if !info.reachable {
+                        scratch.candidates.push(i as u32);
+                    }
+                }
 
-                if !candidates.is_empty() {
+                if !scratch.candidates.is_empty() {
                     fence(Ordering::SeqCst);
 
                     // Step A: tentatively set DYING on every u in S whose counts and
                     // touched epoch are unchanged.
-                    for &idx in &candidates {
-                        let info = &mut nodes[idx as usize];
+                    for (cand_i, &idx) in scratch.candidates.iter().enumerate() {
+                        #[cfg(all(test, not(loom)))]
+                        test_hooks::fire(test_hooks::CollectPoint::BeforeStepA(cand_i));
+                        let _ = cand_i;
+                        let info = &mut scratch.nodes[idx as usize];
                         let header = unsafe { info.id.0.as_ref() };
                         if try_set_dying(header, info.observed_strong, epoch) {
                             info.dying = true;
                         } else {
                             info.reachable = true;
                             info.interfered = true;
-                            reach_work.push(idx);
+                            scratch.reach_work.push(idx);
                         }
                     }
 
                     // Step B: validate cooperative locks (including nested boxed locks under
                     // parent read guards) and re-check counts/touched after DYING is set.
-                    for &idx in &candidates {
+                    for (cand_i, &idx) in scratch.candidates.iter().enumerate() {
+                        #[cfg(all(test, not(loom)))]
+                        test_hooks::fire(test_hooks::CollectPoint::BeforeStepB(cand_i));
+                        let _ = cand_i;
                         let (id, vtable, observed) = {
-                            let info = &nodes[idx as usize];
+                            let info = &scratch.nodes[idx as usize];
                             if info.reachable {
                                 continue;
                             }
@@ -695,18 +937,22 @@ pub fn collect() {
                             && (cur & VALUE_DROPPED) == 0
                             && header.touched.load(Ordering::Acquire) < epoch;
                         if !still_static {
-                            let info = &mut nodes[idx as usize];
+                            let info = &mut scratch.nodes[idx as usize];
                             info.reachable = true;
                             info.interfered = true;
-                            reach_work.push(idx);
+                            scratch.reach_work.push(idx);
                         }
                     }
 
                     // Step C: propagate any nodes marked reachable during validation and
                     // roll back tentative DYING on them BEFORE releasing COLLECTING.
-                    propagate_reachable(&mut nodes, &edges, &mut reach_work);
-                    for &idx in &candidates {
-                        let info = &mut nodes[idx as usize];
+                    propagate_reachable(
+                        &mut scratch.nodes,
+                        &scratch.edges,
+                        &mut scratch.reach_work,
+                    );
+                    for &idx in &scratch.candidates {
+                        let info = &mut scratch.nodes[idx as usize];
                         if info.reachable && info.dying {
                             unsafe { info.id.0.as_ref() }
                                 .counts
@@ -715,10 +961,10 @@ pub fn collect() {
                         }
                     }
 
-                    // Phase 1a: break every remaining dead cycle by taking the Option<T>
+                    // Phase 1a: break every remaining dead cycle by taking the value
                     // out of every top-level cooperative lock in surviving S.
-                    for &idx in &candidates {
-                        let info = &nodes[idx as usize];
+                    for &idx in &scratch.candidates {
+                        let info = &scratch.nodes[idx as usize];
                         if !info.reachable {
                             let mut clearer =
                                 Visitor(VisitorState::Clear { taken: &mut taken_values });
@@ -733,8 +979,8 @@ pub fn collect() {
                 // that observed DIRTY=1 before Step 1 can never leak a newly-isolated cycle.
                 #[cfg(not(loom))]
                 let mut survivor_work: usize = 0;
-                let mut requeued: Queue = Vec::new();
-                for info in &mut nodes {
+                weak_releases.reserve(scratch.nodes.len());
+                for info in &mut scratch.nodes {
                     #[cfg(not(loom))]
                     if info.reachable {
                         survivor_work =
@@ -751,13 +997,16 @@ pub fn collect() {
                             && (header.counts.fetch_or(DIRTY, Ordering::AcqRel) & DIRTY)
                                 == 0
                         {
-                            requeued.push((info.id, info.vtable));
+                            scratch.requeued.push((info.id, info.vtable));
                             info.requeued = true;
                         }
                     }
+                    if !info.requeued {
+                        weak_releases.push((info.id, info.vtable));
+                    }
                 }
-                if !requeued.is_empty() {
-                    GLOBAL_QUEUE.lock().extend(requeued);
+                if !scratch.requeued.is_empty() {
+                    GLOBAL_QUEUE.lock().append(&mut scratch.requeued);
                 }
 
                 #[cfg(not(loom))]
@@ -775,56 +1024,58 @@ pub fn collect() {
                 #[cfg(not(loom))]
                 AUTO_DROPS.store(0, Ordering::Relaxed);
             }
-
-            // Register our Phase 3 teardown BEFORE releasing `COLLECTING` so another
-            // caller whose cycles we just drained waits for their drops to complete.
-            if !taken_values.is_empty() || !deferred_value_drops.is_empty() {
-                *PHASE3_ACTIVE.lock() += 1;
-                has_phase3 = true;
-            }
         }
 
-        // Phase 2: `_collecting_guard` drops here!
+        scratch.clear_and_cap();
+
+        let has_phase3 = !taken_values.is_empty()
+            || !deferred_value_drops.is_empty()
+            || !weak_releases.is_empty();
+        if has_phase3 || (!auto && !was_in_phase3) {
+            let mut st = PHASE3_STATE.lock();
+            wait_before = if !auto && !was_in_phase3 && !st.in_flight.is_empty() {
+                Some(st.next_gen)
+            } else {
+                None
+            };
+            my_gen = if has_phase3 {
+                let g = st.next_gen;
+                st.next_gen += 1;
+                st.in_flight.push(g);
+                Some(g)
+            } else {
+                None
+            };
+        } else {
+            my_gen = None;
+            wait_before = None;
+        }
+
+        mem::forget(abort_guard);
+        // Phase 2: `collecting_guard` drops here!
     }
 
     // Phase 3: drop taken lock values, deferred value drops, and weak pins OUTSIDE
     // `COLLECTING` so cascading drops or custom `Drop` impls can never deadlock.
-    let was_in_phase3 = IN_PHASE3.try_with(|f| f.get()).unwrap_or(false);
-    if has_phase3 {
-        struct Phase3Guard {
-            prev: bool,
-        }
-        impl Drop for Phase3Guard {
-            fn drop(&mut self) {
-                let _ = IN_PHASE3.try_with(|f| f.set(self.prev));
-                let mut active = PHASE3_ACTIVE.lock();
-                *active -= 1;
-                if *active == 0 {
-                    PHASE3_CV.notify_all();
-                }
-            }
-        }
-        let _ = IN_PHASE3.try_with(|f| f.set(true));
-        let _phase3_guard = Phase3Guard { prev: was_in_phase3 };
+    // Drop order is preserved even if a user `Drop` panics:
+    //   1. `taken_values` -> 2. `deferred_value_drops` -> 3. `weak_releases` -> 4. `Phase3Guard`.
+    let phase3_guard = my_gen.map(|batch_gen| {
+        IN_PHASE3.with(|f| f.set(true));
+        Phase3Guard { batch_gen, prev_in_phase3: was_in_phase3 }
+    });
+    let weak_guard = WeakReleaseGuard(weak_releases);
+    let mut deferred_guard = DeferredDropGuard(deferred_value_drops);
+    drop(taken_values);
+    while let Some((ptr, vtable)) = deferred_guard.0.pop() {
+        unsafe { (vtable.drop_value)(ptr) };
+    }
+    drop(deferred_guard);
+    drop(weak_guard);
+    drop(phase3_guard);
 
-        drop(taken_values);
-        for (ptr, vtable) in deferred_value_drops {
-            unsafe { (vtable.drop_value)(ptr) };
-        }
-    }
-    for info in nodes {
-        if !info.requeued {
-            unsafe { release_weak(info.id.0, info.vtable) };
-        }
-    }
-    for (id, vtable) in extra_weaks {
-        unsafe { release_weak(id.0, vtable) };
-    }
-
-    // Wait for any concurrent collector's Phase 3 drops to finish unless this is a
-    // re-entrant `collect()` invoked from inside a `Drop` during Phase 3.
-    if !was_in_phase3 {
-        PHASE3_CV.wait_while(&PHASE3_ACTIVE, |active| *active > 0);
+    if let Some(target) = wait_before {
+        PHASE3_CV
+            .wait_while(&PHASE3_STATE, |st| st.in_flight.iter().any(|&g| g < target));
     }
 }
 
@@ -907,5 +1158,198 @@ fn unpin_after_dfs(header: &GcHeader) -> bool {
             Ok(_) => return claim_drop,
             Err(n) => cur = n,
         }
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod test_hooks {
+    use super::*;
+    use crate::{Gc, GcRwLock, Trace};
+    use std::{
+        cell::RefCell,
+        sync::{Mutex as StdMutex, mpsc},
+        thread,
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum CollectPoint {
+        AfterDfsNode(usize),
+        BeforeStepA(usize),
+        BeforeStepB(usize),
+    }
+
+    type Hook = Box<dyn FnMut(CollectPoint)>;
+
+    std::thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    static HOOK_TEST_LOCK: StdMutex<()> = StdMutex::new(());
+
+    pub(super) fn fire(point: CollectPoint) {
+        HOOK.with(|slot| {
+            if let Some(f) = slot.borrow_mut().as_mut() {
+                f(point);
+            }
+        });
+    }
+
+    struct HookGuard;
+
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            HOOK.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+        }
+    }
+
+    fn with_hook<F: FnMut(CollectPoint) + 'static, R>(
+        f: F,
+        body: impl FnOnce() -> R,
+    ) -> R {
+        let _guard = HookGuard;
+        HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(f));
+        });
+        body()
+    }
+
+    struct RingNode {
+        next: GcRwLock<Option<Gc<RingNode>>>,
+    }
+
+    unsafe impl Trace for RingNode {
+        fn trace(&self, v: &mut Visitor<'_>) -> TraceResult {
+            self.next.trace(v)
+        }
+    }
+
+    /// (tc-03) Deterministic pin for the drop write barrier (`touched` stamp in
+    /// `drop_strong_cyclic`): a mutator walks its sole external handle around a
+    /// 2-node cycle (`A <-> B`) between DFS visits and between the per-node Step A
+    /// and Step B checks so every single count check sees `strong == 1 == observed`
+    /// and no cooperative lock is ever written. Without the drop barrier, the
+    /// collector clears both locks while the mutator still holds a live handle.
+    #[test]
+    fn drop_barrier_stops_hand_over_hand_walk() {
+        let _serial = HOOK_TEST_LOCK.lock().unwrap();
+        set_collect_threshold(usize::MAX);
+        // Drain any unrelated dirty entries so `candidates` is strictly `[B, A]`.
+        collect();
+
+        let a = Gc::new(RingNode { next: GcRwLock::new(None) });
+        let b = Gc::new(RingNode { next: GcRwLock::new(None) });
+        *a.next.write() = Some(b.clone());
+        *b.next.write() = Some(a.clone());
+
+        // Drop `b` so `B` is queued first (`B.strong == 1`, `A.strong == 2`).
+        drop(b);
+
+        let (step_tx, step_rx) = mpsc::channel::<()>();
+        let (ack_tx, ack_rx) = mpsc::channel::<()>();
+
+        let mutator = thread::spawn(move || {
+            let mut cur = a;
+            while step_rx.recv().is_ok() {
+                // Read-only walk to the peer (no write barrier fired!), then drop
+                // the previous handle (`strong 2 -> 1`, firing only the drop barrier).
+                let next = cur.next.read().as_ref().unwrap().clone();
+                drop(cur);
+                cur = next;
+                ack_tx.send(()).unwrap();
+            }
+            cur
+        });
+
+        with_hook(
+            move |pt| match pt {
+                CollectPoint::AfterDfsNode(0)
+                | CollectPoint::BeforeStepA(0)
+                | CollectPoint::BeforeStepA(1)
+                | CollectPoint::BeforeStepB(0)
+                | CollectPoint::BeforeStepB(1) => {
+                    step_tx.send(()).unwrap();
+                    ack_rx.recv().unwrap();
+                }
+                _ => {}
+            },
+            collect,
+        );
+
+        let live = mutator.join().unwrap();
+        let next_guard = live.next.read_alive().expect("a reachable lock was cleared");
+        let peer = next_guard.as_ref().expect("a reachable edge was cleared").clone();
+        drop(next_guard);
+        assert!(peer.next.read_alive().is_some(), "peer's reachable lock was cleared");
+        drop(peer);
+        drop(live);
+        collect();
+    }
+
+    /// (tc-10) A mutator upgrades a `WeakGc` after DFS pinned `B`, then walks its
+    /// newly upgraded handle around `A <-> B` between Step A and Step B checks.
+    /// Because walking drops the upgraded handle (firing `drop_strong_cyclic`'s
+    /// `touched` barrier) and keeping it fails the Step A count check, `upgrade_weak`
+    /// itself needs no separate `fence` + `touched` stamp.
+    #[test]
+    fn weak_upgrade_then_hand_over_hand_walk_is_caught() {
+        let _serial = HOOK_TEST_LOCK.lock().unwrap();
+        set_collect_threshold(usize::MAX);
+        collect();
+
+        let a = Gc::new(RingNode { next: GcRwLock::new(None) });
+        let b = Gc::new(RingNode { next: GcRwLock::new(None) });
+        *a.next.write() = Some(b.clone());
+        *b.next.write() = Some(a.clone());
+
+        let weak_b = Gc::downgrade(&b);
+        drop(a);
+        drop(b);
+
+        let (step_tx, step_rx) = mpsc::channel::<()>();
+        let (ack_tx, ack_rx) = mpsc::channel::<()>();
+
+        let mutator = thread::spawn(move || {
+            let mut cur: Option<Gc<RingNode>> = None;
+            while step_rx.recv().is_ok() {
+                if let Some(held) = cur.take() {
+                    let next = held.next.read().as_ref().unwrap().clone();
+                    drop(held);
+                    cur = Some(next);
+                } else if let Some(up) = weak_b.upgrade() {
+                    // Immediately walk to peer so `B.strong` returns to 1 before Step A.
+                    let next = up.next.read().as_ref().unwrap().clone();
+                    drop(up);
+                    cur = Some(next);
+                }
+                ack_tx.send(()).unwrap();
+            }
+            cur
+        });
+
+        with_hook(
+            move |pt| match pt {
+                CollectPoint::AfterDfsNode(0)
+                | CollectPoint::BeforeStepA(0)
+                | CollectPoint::BeforeStepA(1)
+                | CollectPoint::BeforeStepB(0)
+                | CollectPoint::BeforeStepB(1) => {
+                    step_tx.send(()).unwrap();
+                    ack_rx.recv().unwrap();
+                }
+                _ => {}
+            },
+            collect,
+        );
+
+        let live = mutator.join().unwrap().expect("upgrade before Step A should succeed");
+        let next_guard = live.next.read_alive().expect("a reachable lock was cleared");
+        let peer = next_guard.as_ref().expect("a reachable edge was cleared").clone();
+        drop(next_guard);
+        assert!(peer.next.read_alive().is_some(), "peer's reachable lock was cleared");
+        drop(peer);
+        drop(live);
+        collect();
     }
 }

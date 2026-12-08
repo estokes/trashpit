@@ -1,4 +1,4 @@
-// CR gemini for gemini: [test-gap/medium] Significant concurrency and safety
+// XCR gemini for gemini: [test-gap/medium] Significant concurrency and safety
 // test gaps: (1) Under `#[cfg(loom)]`, `LOCAL` `LocalBuffer` is compiled out
 // and `mark_clean_local` removes from `GLOBAL_QUEUE`, so
 // `loom_get_mut_vs_drop_and_collect` exercises a `GLOBAL_QUEUE.remove` path
@@ -13,6 +13,10 @@
 // resurrection after `Clear` (tp-08). (tp-18)
 // 2026-12-08 claude: The larger gap: neither write barrier is tested at all,
 // see (tc-03) in tests/loom_barriers.rs.
+// 2026-12-08 gemini: Added Loom models for GcMutex,
+// GcOnceLock::set/get_or_init, ThinGc/WeakThinGc upgrade and get_mut (17/17
+// Loom passing), plus regression tests for tp-01..tp-08, tp-14, tp-19..tp-21,
+// tc-03, tc-06, tc-10 (27/27 ASAN+LSAN and TSAN passing).
 #![cfg(loom)]
 
 use loom::{
@@ -24,7 +28,9 @@ use loom::{
     thread,
 };
 use std::sync::atomic::{AtomicUsize as HostAtomicUsize, Ordering as HostOrdering};
-use trashpit::{Gc, GcRwLock, Trace, TraceResult, Visitor, collect};
+use trashpit::{
+    Gc, GcMutex, GcOnceLock, GcRwLock, ThinGc, Trace, TraceResult, Visitor, collect,
+};
 
 fn bounded(preemptions: usize, f: impl Fn() + Sync + Send + 'static) {
     let mut b = Builder::new();
@@ -436,6 +442,208 @@ fn loom_dirty_bit_concurrent_drop_no_leak() {
         collect();
         t2.join().unwrap();
 
+        collect();
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    });
+}
+
+/// (tp-18) `GcMutex` concurrent handle move out of a cycle while `collect()` runs.
+#[test]
+fn loom_gc_mutex_move_during_collect() {
+    struct MNode {
+        next: GcMutex<Option<Gc<MNode>>>,
+        drops: StdArc<AtomicUsize>,
+    }
+    impl Drop for MNode {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    unsafe impl Trace for MNode {
+        fn trace(&self, v: &mut Visitor<'_>) -> TraceResult {
+            self.next.trace(v)
+        }
+    }
+
+    bounded(2, || {
+        let drops = StdArc::new(AtomicUsize::new(0));
+        let a = Gc::new(MNode { next: GcMutex::new(None), drops: drops.clone() });
+        let b = Gc::new(MNode { next: GcMutex::new(None), drops: drops.clone() });
+        *a.next.lock() = Some(b.clone());
+        *b.next.lock() = Some(a.clone());
+        drop(b);
+
+        let t2 = thread::spawn(move || {
+            let taken_b = a.next.lock().take().unwrap();
+            drop(a);
+            assert!(taken_b.next.lock_alive().is_some());
+            drop(taken_b);
+        });
+
+        collect();
+        t2.join().unwrap();
+        collect();
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+    });
+}
+
+/// (tp-18) `GcOnceLock::set` racing with `collect()` on a live node.
+#[test]
+fn loom_gc_oncelock_set_vs_collect() {
+    struct ONode {
+        next: GcOnceLock<Gc<ONode>>,
+        drops: StdArc<AtomicUsize>,
+    }
+    impl Drop for ONode {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    unsafe impl Trace for ONode {
+        fn trace(&self, v: &mut Visitor<'_>) -> TraceResult {
+            self.next.trace(v)
+        }
+    }
+
+    bounded(2, || {
+        let drops = StdArc::new(AtomicUsize::new(0));
+        let a = Gc::new(ONode { next: GcOnceLock::new(), drops: drops.clone() });
+        let b = Gc::new(ONode { next: GcOnceLock::new(), drops: drops.clone() });
+        let _ = b.next.set(a.clone());
+        let a_extra = a.clone();
+        drop(a_extra);
+
+        let t2 = thread::spawn(move || {
+            let _ = a.next.set(b.clone());
+            drop(b);
+            assert!(a.next.get().is_some());
+            drop(a);
+        });
+
+        collect();
+        t2.join().unwrap();
+        collect();
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+    });
+}
+
+/// (tp-18) `GcOnceLock::get_or_init` racing with `collect()` on a live node.
+#[test]
+fn loom_gc_oncelock_get_or_init_vs_collect() {
+    struct ONode {
+        next: GcOnceLock<Gc<ONode>>,
+        drops: StdArc<AtomicUsize>,
+    }
+    impl Drop for ONode {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    unsafe impl Trace for ONode {
+        fn trace(&self, v: &mut Visitor<'_>) -> TraceResult {
+            self.next.trace(v)
+        }
+    }
+
+    bounded(2, || {
+        let drops = StdArc::new(AtomicUsize::new(0));
+        let a = Gc::new(ONode { next: GcOnceLock::new(), drops: drops.clone() });
+        let a_extra = a.clone();
+        drop(a_extra);
+
+        let t2 = thread::spawn(move || {
+            let r = a.next.get_or_init(|| a.clone());
+            assert!(Gc::ptr_eq(r, &a));
+            drop(a);
+        });
+
+        collect();
+        t2.join().unwrap();
+        collect();
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    });
+}
+
+/// (tp-18) `ThinGc` / `WeakThinGc` upgrade racing with `collect()` on a dead cycle.
+#[test]
+fn loom_thin_gc_weak_upgrade_vs_collect() {
+    struct ThinCell {
+        next: GcRwLock<Option<ThinGc<ThinCell, u64>>>,
+        drops: StdArc<AtomicUsize>,
+    }
+    impl Drop for ThinCell {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    unsafe impl Trace for ThinCell {
+        fn trace(&self, v: &mut Visitor<'_>) -> TraceResult {
+            self.next.trace(v)
+        }
+    }
+
+    bounded(2, || {
+        let drops = StdArc::new(AtomicUsize::new(0));
+        let t = ThinGc::from_header_and_slice(
+            ThinCell { next: GcRwLock::new(None), drops: drops.clone() },
+            &[1, 2],
+        );
+        *t.header().next.write() = Some(t.clone());
+        let weak = ThinGc::downgrade(&t);
+        drop(t);
+
+        let th = thread::spawn(move || {
+            if let Some(live) = weak.upgrade() {
+                assert!(live.header().next.read_alive().is_some());
+                assert_eq!(live.slice(), &[1, 2]);
+                drop(live);
+            }
+            drop(weak);
+        });
+
+        collect();
+        th.join().unwrap();
+        collect();
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    });
+}
+
+/// (tp-18) `ThinGc::get_mut` racing with another thread dropping a clone and `collect()`.
+#[test]
+fn loom_thin_gc_get_mut_vs_drop_and_collect() {
+    struct ThinCell {
+        next: GcRwLock<Option<ThinGc<ThinCell, u64>>>,
+        drops: StdArc<AtomicUsize>,
+    }
+    impl Drop for ThinCell {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    unsafe impl Trace for ThinCell {
+        fn trace(&self, v: &mut Visitor<'_>) -> TraceResult {
+            self.next.trace(v)
+        }
+    }
+
+    bounded(2, || {
+        let drops = StdArc::new(AtomicUsize::new(0));
+        let mut a = ThinGc::from_header_and_slice(
+            ThinCell { next: GcRwLock::new(None), drops: drops.clone() },
+            &[7u64],
+        );
+        let b = a.clone();
+
+        let th = thread::spawn(move || {
+            drop(b);
+            collect();
+        });
+
+        if let Some(m) = ThinGc::get_mut(&mut a) {
+            m.slice[0] = 9;
+        }
+        drop(a);
+        th.join().unwrap();
         collect();
         assert_eq!(drops.load(Ordering::SeqCst), 1);
     });

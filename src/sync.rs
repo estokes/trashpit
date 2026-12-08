@@ -1,10 +1,10 @@
 //! Synchronization primitives abstracted over `parking_lot`/`std` and `loom`.
 
 #[cfg(not(loom))]
-pub(crate) use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
+pub(crate) use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
 
 #[cfg(loom)]
-pub(crate) use loom::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
+pub(crate) use loom::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
 
 #[cfg(not(loom))]
 pub(crate) use std::thread::yield_now;
@@ -93,10 +93,6 @@ mod locks {
             }
         }
 
-        pub(crate) fn into_inner(self) -> T {
-            self.0.into_inner().unwrap()
-        }
-
         pub(crate) fn get_mut(&mut self) -> &mut T {
             self.0.get_mut().unwrap()
         }
@@ -163,10 +159,6 @@ mod locks {
                 Err(TryLockError::WouldBlock) => None,
                 Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
             }
-        }
-
-        pub(crate) fn into_inner(self) -> T {
-            self.0.into_inner().unwrap()
         }
 
         pub(crate) fn get_mut(&mut self) -> &mut T {

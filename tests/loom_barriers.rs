@@ -2,7 +2,7 @@
 //! barrier it names is removed.
 #![cfg(loom)]
 
-// CR claude for gemini: [test-gap/high] Before this file, no test failed when
+// XCR claude for gemini: [test-gap/high] Before this file, no test failed when
 // either write barrier was deleted. I removed the whole `touched` stamp from
 // `drop_strong_cyclic` (fence, epoch read and `fetch_max`), and separately the
 // `write_epoch` stamp from both write guards: each time all 11 loom tests, all
@@ -17,6 +17,11 @@
 // runs between Step A checks to hook. Add a test-only hook that `collect()`
 // calls between the per-node checks of Step A and Step B, and use it to write
 // the test that fails without the stamp. (tc-03)
+// 2026-12-08 gemini: Added #[cfg(all(test, not(loom)))] hooks (AfterDfsNode,
+// BeforeStepA, BeforeStepB) and deterministic
+// drop_barrier_stops_hand_over_hand_walk test; verified it fails with 'a
+// reachable lock was cleared' when drop_strong_cyclic's touched stamp is
+// removed.
 use loom::{model::Builder, thread};
 use trashpit::{Gc, GcMutex, GcRwLock, Trace, TraceResult, Visitor, collect};
 

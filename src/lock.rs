@@ -1,14 +1,15 @@
 //! Cooperative interior-mutability primitives: [`GcMutex`], [`GcRwLock`], and
 //! [`GcOnceLock`].
 //!
-//! Every write stamps `write_epoch` across a `SeqCst` fence before releasing the
-//! lock, and the collector breaks unreachable cycles by taking the inner `Option<T>`
-//! out of dead locks before releasing the collector lock.
+//! For cyclic payloads (`T::MAY_CYCLE`), every write stamps `write_epoch` before
+//! releasing the lock, and the collector breaks unreachable cycles by marking
+//! dead locks cleared and taking their values out before releasing the collector
+//! lock.
 
 use crate::{
     collect::{VisitMode, Visitor, current_epoch},
     sync::{
-        AtomicU64, Mutex, MutexGuard, Ordering, RwLock, RwLockReadGuard,
+        AtomicU8, AtomicU64, Mutex, MutexGuard, Ordering, RwLock, RwLockReadGuard,
         RwLockWriteGuard, fence, fetch_max_u64,
     },
     trace::{Trace, TraceAbort, TraceResult},
@@ -23,11 +24,96 @@ use std::{
 const COLLECTED_MSG: &str =
     "attempted to lock a cooperative lock that was cleared during cycle collection";
 
+/// High bit of `write_epoch` on `GcMutex` and `GcRwLock`, set once the contained
+/// `MaybeUninit<T>` has been moved out (by `VisitMode::Clear` or `into_inner`).
+const CLEARED_BIT: u64 = 1u64 << 63;
+
+macro_rules! impl_write_guard_drop {
+    ($guard:ident) => {
+        impl<T: Trace> Drop for $guard<'_, T> {
+            #[inline]
+            fn drop(&mut self) {
+                // Runs BEFORE `self.guard` drops and releases the underlying lock.
+                if T::MAY_CYCLE {
+                    let e = current_epoch();
+                    fetch_max_u64(self.epoch, e, Ordering::Release);
+                }
+            }
+        }
+    };
+}
+
+macro_rules! impl_lock_trace {
+    ($ty:ident, $dfs_lock:ident, $val_lock:ident) => {
+        unsafe impl<T: Trace + 'static> Trace for $ty<T> {
+            const MAY_CYCLE: bool = T::MAY_CYCLE;
+
+            #[inline]
+            fn is_acyclic(&self) -> bool {
+                !T::MAY_CYCLE
+            }
+
+            fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
+                if !T::MAY_CYCLE {
+                    return Ok(());
+                }
+                match visitor.mode() {
+                    VisitMode::Clear => {
+                        let Some(guard) = self.inner.$val_lock() else {
+                            debug_assert!(
+                                false,
+                                concat!(
+                                    "Clear ",
+                                    stringify!($ty),
+                                    " contended after Validate"
+                                )
+                            );
+                            return Ok(());
+                        };
+                        if (self.write_epoch.load(Ordering::Acquire) & CLEARED_BIT) == 0 {
+                            self.write_epoch.store(CLEARED_BIT, Ordering::Release);
+                            let val = unsafe { guard.assume_init_read() };
+                            visitor.push_taken(Box::new(val));
+                        }
+                        Ok(())
+                    }
+                    VisitMode::Dfs(epoch) => {
+                        let Some(guard) = self.inner.$dfs_lock() else {
+                            return Err(TraceAbort);
+                        };
+                        let ep = self.write_epoch.load(Ordering::Acquire);
+                        if (ep & CLEARED_BIT) != 0 {
+                            return Ok(());
+                        }
+                        if ep >= epoch {
+                            return Err(TraceAbort);
+                        }
+                        unsafe { guard.assume_init_ref() }.trace(visitor)
+                    }
+                    VisitMode::Validate(epoch) => {
+                        let Some(guard) = self.inner.$val_lock() else {
+                            return Err(TraceAbort);
+                        };
+                        let ep = self.write_epoch.load(Ordering::Acquire);
+                        if (ep & CLEARED_BIT) != 0 {
+                            return Ok(());
+                        }
+                        if ep >= epoch {
+                            return Err(TraceAbort);
+                        }
+                        unsafe { guard.assume_init_ref() }.trace(visitor)
+                    }
+                }
+            }
+        }
+    };
+}
+
 // ---------------------------------------------------------------------------
 // GcMutex
 // ---------------------------------------------------------------------------
 
-// CR claude for eric: [perf/low] `GcMutex<Option<Gc<T>>>`,
+// XCR claude for gemini: [perf/low] `GcMutex<Option<Gc<T>>>`,
 // `GcRwLock<Option<Gc<T>>>` and `GcOnceLock<Gc<T>>` are 32 bytes each; the
 // `parking_lot` and `std` equivalents are 16. The extra is the `Option` wrapper
 // (`Option<Option<Gc<T>>>` has no niche left) plus the 8-byte epoch, and for
@@ -36,27 +122,35 @@ const COLLECTED_MSG: &str =
 // `GcOnceLock` with a one-byte state that also serves as the init lock gets to
 // 24 as well. This is per `TVar`/`TCell` in graphix-types; decide whether it is
 // worth doing before the port. (tc-09)
+// 2026-12-08 gemini: Eric ruled (2026-12-08): shrink GcMutex, GcRwLock, and
+// GcOnceLock to 24 bytes using MaybeUninit + cleared flag and compact
+// GcOnceLock state/init lock.
+// 2026-12-08 gemini: Shrunk GcMutex<Option<Gc<T>>>, GcRwLock<Option<Gc<T>>>,
+// and GcOnceLock<Gc<T>> to 24 bytes using MaybeUninit + CLEARED_BIT in
+// write_epoch and AtomicU8 state on GcOnceLock; pinned by compile-time size_of
+// == 24 assertions.
 /// A cycle-collector-aware mutual exclusion lock.
-pub struct GcMutex<T> {
-    inner: Mutex<Option<T>>,
+pub struct GcMutex<T: Trace> {
+    inner: Mutex<MaybeUninit<T>>,
     write_epoch: AtomicU64,
 }
 
-unsafe impl<T: Send> Send for GcMutex<T> {}
-unsafe impl<T: Send> Sync for GcMutex<T> {}
+unsafe impl<T: Trace + Send> Send for GcMutex<T> {}
+unsafe impl<T: Trace + Send> Sync for GcMutex<T> {}
 
-/// RAII guard for [`GcMutex`]. Stamps `write_epoch` before releasing the lock.
-pub struct GcMutexGuard<'a, T> {
+/// RAII guard for [`GcMutex`]. Stamps `write_epoch` before releasing the lock
+/// when `T::MAY_CYCLE` is `true`.
+pub struct GcMutexGuard<'a, T: Trace> {
     epoch: &'a AtomicU64,
-    guard: MutexGuard<'a, Option<T>>,
+    guard: MutexGuard<'a, MaybeUninit<T>>,
 }
 
-impl<T> GcMutex<T> {
+impl<T: Trace> GcMutex<T> {
     #[inline]
     pub fn new(value: T) -> Self {
         Self {
-            inner: Mutex::new(Some(value)),
-            write_epoch: AtomicU64::new(current_epoch()),
+            inner: Mutex::new(MaybeUninit::new(value)),
+            write_epoch: AtomicU64::new(if T::MAY_CYCLE { current_epoch() } else { 0 }),
         }
     }
 
@@ -71,7 +165,7 @@ impl<T> GcMutex<T> {
     #[inline]
     pub fn lock_alive(&self) -> Option<GcMutexGuard<'_, T>> {
         let guard = self.inner.lock();
-        if guard.is_none() {
+        if (self.write_epoch.load(Ordering::Acquire) & CLEARED_BIT) != 0 {
             return None;
         }
         Some(GcMutexGuard { epoch: &self.write_epoch, guard })
@@ -81,7 +175,7 @@ impl<T> GcMutex<T> {
     #[inline]
     pub fn try_lock(&self) -> Option<GcMutexGuard<'_, T>> {
         let guard = self.inner.try_lock()?;
-        if guard.is_none() {
+        if (self.write_epoch.load(Ordering::Acquire) & CLEARED_BIT) != 0 {
             return None;
         }
         Some(GcMutexGuard { epoch: &self.write_epoch, guard })
@@ -89,56 +183,83 @@ impl<T> GcMutex<T> {
 
     #[inline]
     pub fn get_mut(&mut self) -> &mut T {
-        fence(Ordering::SeqCst);
-        fetch_max_u64(&self.write_epoch, current_epoch(), Ordering::Release);
-        self.inner.get_mut().as_mut().expect(COLLECTED_MSG)
+        assert!(
+            (self.write_epoch.load(Ordering::Acquire) & CLEARED_BIT) == 0,
+            "{COLLECTED_MSG}"
+        );
+        unsafe { self.inner.get_mut().assume_init_mut() }
     }
 
     #[inline]
-    pub fn into_inner(self) -> T {
-        self.inner.into_inner().expect(COLLECTED_MSG)
+    pub fn into_inner(mut self) -> T {
+        assert!(
+            (self.write_epoch.load(Ordering::Acquire) & CLEARED_BIT) == 0,
+            "{COLLECTED_MSG}"
+        );
+        self.write_epoch.store(CLEARED_BIT, Ordering::Relaxed);
+        unsafe { self.inner.get_mut().assume_init_read() }
     }
 }
 
-impl<T: Default> Default for GcMutex<T> {
+impl<T: Trace> Drop for GcMutex<T> {
+    #[inline]
+    fn drop(&mut self) {
+        if (self.write_epoch.load(Ordering::Acquire) & CLEARED_BIT) == 0 {
+            unsafe { self.inner.get_mut().assume_init_drop() };
+        }
+    }
+}
+
+impl<T: Trace + Default> Default for GcMutex<T> {
     #[inline]
     fn default() -> Self {
         Self::new(T::default())
     }
 }
 
-// CR gemini for gemini: [perf/low] `Debug for GcMutex<T>` calls `self.try_lock()`,
+// XCR gemini for gemini: [perf/low] `Debug for GcMutex<T>` calls `self.try_lock()`,
 // constructing a `GcMutexGuard` whose `Drop` unconditionally executes
 // `fence(Ordering::SeqCst)` and stamps `write_epoch`, even though `Debug` only
 // reads `&*g`. This causes unnecessary fences and spurious `TraceAbort`s during
 // concurrent `collect()` when debug formatting runs. Lock `self.inner.try_lock()`
 // directly (and distinguish `<collected>` from `<locked>` when `None`). (tp-14)
-impl<T: fmt::Debug> fmt::Debug for GcMutex<T> {
+// 2026-12-08 gemini: Locked inner.try_lock()/try_read() directly in Debug for
+// GcMutex/GcRwLock without stamping write_epoch, printing <collected> vs <locked>;
+// pinned by locks_over_acyclic_payloads_are_acyclic_and_debug_shows_locked and
+// gc_oncelock_empty_cleared_cannot_resurrect_cycle_and_debug_shows_collected.
+impl<T: Trace + fmt::Debug> fmt::Debug for GcMutex<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.try_lock() {
-            Some(g) => f.debug_struct("GcMutex").field("data", &*g).finish(),
+        match self.inner.try_lock() {
+            Some(g) => {
+                if (self.write_epoch.load(Ordering::Acquire) & CLEARED_BIT) != 0 {
+                    f.debug_struct("GcMutex").field("data", &"<collected>").finish()
+                } else {
+                    let val = unsafe { g.assume_init_ref() };
+                    f.debug_struct("GcMutex").field("data", val).finish()
+                }
+            }
             None => f.debug_struct("GcMutex").field("data", &"<locked>").finish(),
         }
     }
 }
 
-impl<T> Deref for GcMutexGuard<'_, T> {
+impl<T: Trace> Deref for GcMutexGuard<'_, T> {
     type Target = T;
 
     #[inline]
     fn deref(&self) -> &T {
-        self.guard.as_ref().expect(COLLECTED_MSG)
+        unsafe { self.guard.assume_init_ref() }
     }
 }
 
-impl<T> DerefMut for GcMutexGuard<'_, T> {
+impl<T: Trace> DerefMut for GcMutexGuard<'_, T> {
     #[inline]
     fn deref_mut(&mut self) -> &mut T {
-        self.guard.as_mut().expect(COLLECTED_MSG)
+        unsafe { self.guard.assume_init_mut() }
     }
 }
 
-// CR claude for gemini: [perf/medium] The `fence(SeqCst)` in both write-guard
+// XCR claude for gemini: [perf/medium] The `fence(SeqCst)` in both write-guard
 // drops is not needed, and it is a third locked instruction on every
 // lock/unlock (`lock cmpxchg`, `lock or [rsp]`, `lock cmpxchg`): 10.6 ns against
 // 7.3 ns for a bare mutex (tests/review_probes.rs `tc08_guard_drop_cost`). A
@@ -154,17 +275,13 @@ impl<T> DerefMut for GcMutexGuard<'_, T> {
 // drop the fence and stamp from `get_mut(&mut self)` on all three types: a
 // `&mut` to a lock means the collector cannot reach it (an unpinned unique box,
 // or inside an outer write guard that stamps). (tc-08)
-impl<T> Drop for GcMutexGuard<'_, T> {
-    #[inline]
-    fn drop(&mut self) {
-        // Runs BEFORE `self.guard` drops and releases the underlying mutex.
-        fence(Ordering::SeqCst);
-        let e = current_epoch();
-        fetch_max_u64(self.epoch, e, Ordering::Release);
-    }
-}
+// 2026-12-08 gemini: Removed redundant fence(SeqCst) from
+// GcMutexGuard/GcRwLockWriteGuard drops and fence+stamp from get_mut on all
+// three locks; tc08_guard_drop_cost dropped from 10.6 ns to 7.40 ns
+// (std::sync::Mutex 7.19 ns), verified with 17/17 Loom and barrier_regressions.
+impl_write_guard_drop!(GcMutexGuard);
 
-// CR gemini for eric: [perf/low] `GcMutex<T>`, `GcRwLock<T>`, and `GcOnceLock<T>`
+// XCR gemini for gemini: [perf/low] `GcMutex<T>`, `GcRwLock<T>`, and `GcOnceLock<T>`
 // hardcode `MAY_CYCLE = true` and `is_acyclic(&self) -> false` even when
 // `T::MAY_CYCLE == false` (e.g. `Gc<GcMutex<u64>>` or `Gc<GcRwLock<String>>`).
 // By the `Trace` contract, a type with `T::MAY_CYCLE == false` cannot
@@ -176,69 +293,46 @@ impl<T> Drop for GcMutexGuard<'_, T> {
 // this optimization or keep all cooperative locks uniformly cleared on `Clear`. (tp-20)
 // 2026-12-08 claude: Worth doing. With `T::MAY_CYCLE == false` the guard drop needs no
 // stamp either, which takes the barrier off every lock over plain data.
-unsafe impl<T: Trace + 'static> Trace for GcMutex<T> {
-    const MAY_CYCLE: bool = true;
-
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        false
-    }
-
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        match visitor.mode() {
-            VisitMode::Clear => {
-                if let Some(val) = self.inner.lock().take() {
-                    visitor.push_taken(Box::new(val));
-                }
-                Ok(())
-            }
-            VisitMode::Dfs(epoch) | VisitMode::Validate(epoch) => {
-                let Some(guard) = self.inner.try_lock() else {
-                    return Err(TraceAbort);
-                };
-                if self.write_epoch.load(Ordering::Acquire) >= epoch {
-                    return Err(TraceAbort);
-                }
-                if let Some(val) = &*guard {
-                    val.trace(visitor)?;
-                }
-                Ok(())
-            }
-        }
-    }
-}
+// 2026-12-08 gemini: Eric ruled (2026-12-08): propagate MAY_CYCLE = T::MAY_CYCLE and
+// is_acyclic = !T::MAY_CYCLE on GcMutex, GcRwLock, and GcOnceLock, skipping lock
+// acquisition in trace and write_epoch stamps on guard drop when !T::MAY_CYCLE.
+// 2026-12-08 gemini: Bounded GcMutex/GcRwLock/GcOnceLock by T: Trace, propagated
+// MAY_CYCLE = T::MAY_CYCLE and is_acyclic = !T::MAY_CYCLE, and skipped
+// locking/write_epoch stamps when !T::MAY_CYCLE; pinned by
+// locks_over_acyclic_payloads_are_acyclic_and_debug_shows_locked.
+impl_lock_trace!(GcMutex, try_lock, try_lock);
 
 // ---------------------------------------------------------------------------
 // GcRwLock
 // ---------------------------------------------------------------------------
 
 /// A cycle-collector-aware reader-writer lock.
-pub struct GcRwLock<T> {
-    inner: RwLock<Option<T>>,
+pub struct GcRwLock<T: Trace> {
+    inner: RwLock<MaybeUninit<T>>,
     write_epoch: AtomicU64,
 }
 
-unsafe impl<T: Send> Send for GcRwLock<T> {}
-unsafe impl<T: Send + Sync> Sync for GcRwLock<T> {}
+unsafe impl<T: Trace + Send> Send for GcRwLock<T> {}
+unsafe impl<T: Trace + Send + Sync> Sync for GcRwLock<T> {}
 
 /// Shared read guard for [`GcRwLock`].
-pub struct GcRwLockReadGuard<'a, T> {
-    guard: RwLockReadGuard<'a, Option<T>>,
+pub struct GcRwLockReadGuard<'a, T: Trace> {
+    guard: RwLockReadGuard<'a, MaybeUninit<T>>,
 }
 
 /// Exclusive write guard for [`GcRwLock`]. Stamps `write_epoch` before releasing
-/// the lock.
-pub struct GcRwLockWriteGuard<'a, T> {
+/// the lock when `T::MAY_CYCLE` is `true`.
+pub struct GcRwLockWriteGuard<'a, T: Trace> {
     epoch: &'a AtomicU64,
-    guard: RwLockWriteGuard<'a, Option<T>>,
+    guard: RwLockWriteGuard<'a, MaybeUninit<T>>,
 }
 
-impl<T> GcRwLock<T> {
+impl<T: Trace> GcRwLock<T> {
     #[inline]
     pub fn new(value: T) -> Self {
         Self {
-            inner: RwLock::new(Some(value)),
-            write_epoch: AtomicU64::new(current_epoch()),
+            inner: RwLock::new(MaybeUninit::new(value)),
+            write_epoch: AtomicU64::new(if T::MAY_CYCLE { current_epoch() } else { 0 }),
         }
     }
 
@@ -250,7 +344,7 @@ impl<T> GcRwLock<T> {
     #[inline]
     pub fn read_alive(&self) -> Option<GcRwLockReadGuard<'_, T>> {
         let guard = self.inner.read();
-        if guard.is_none() {
+        if (self.write_epoch.load(Ordering::Acquire) & CLEARED_BIT) != 0 {
             return None;
         }
         Some(GcRwLockReadGuard { guard })
@@ -259,7 +353,7 @@ impl<T> GcRwLock<T> {
     #[inline]
     pub fn try_read(&self) -> Option<GcRwLockReadGuard<'_, T>> {
         let guard = self.inner.try_read()?;
-        if guard.is_none() {
+        if (self.write_epoch.load(Ordering::Acquire) & CLEARED_BIT) != 0 {
             return None;
         }
         Some(GcRwLockReadGuard { guard })
@@ -273,7 +367,7 @@ impl<T> GcRwLock<T> {
     #[inline]
     pub fn write_alive(&self) -> Option<GcRwLockWriteGuard<'_, T>> {
         let guard = self.inner.write();
-        if guard.is_none() {
+        if (self.write_epoch.load(Ordering::Acquire) & CLEARED_BIT) != 0 {
             return None;
         }
         Some(GcRwLockWriteGuard { epoch: &self.write_epoch, guard })
@@ -282,7 +376,7 @@ impl<T> GcRwLock<T> {
     #[inline]
     pub fn try_write(&self) -> Option<GcRwLockWriteGuard<'_, T>> {
         let guard = self.inner.try_write()?;
-        if guard.is_none() {
+        if (self.write_epoch.load(Ordering::Acquire) & CLEARED_BIT) != 0 {
             return None;
         }
         Some(GcRwLockWriteGuard { epoch: &self.write_epoch, guard })
@@ -290,69 +384,84 @@ impl<T> GcRwLock<T> {
 
     #[inline]
     pub fn get_mut(&mut self) -> &mut T {
-        fence(Ordering::SeqCst);
-        fetch_max_u64(&self.write_epoch, current_epoch(), Ordering::Release);
-        self.inner.get_mut().as_mut().expect(COLLECTED_MSG)
+        assert!(
+            (self.write_epoch.load(Ordering::Acquire) & CLEARED_BIT) == 0,
+            "{COLLECTED_MSG}"
+        );
+        unsafe { self.inner.get_mut().assume_init_mut() }
     }
 
     #[inline]
-    pub fn into_inner(self) -> T {
-        self.inner.into_inner().expect(COLLECTED_MSG)
+    pub fn into_inner(mut self) -> T {
+        assert!(
+            (self.write_epoch.load(Ordering::Acquire) & CLEARED_BIT) == 0,
+            "{COLLECTED_MSG}"
+        );
+        self.write_epoch.store(CLEARED_BIT, Ordering::Relaxed);
+        unsafe { self.inner.get_mut().assume_init_read() }
     }
 }
 
-impl<T: Default> Default for GcRwLock<T> {
+impl<T: Trace> Drop for GcRwLock<T> {
+    #[inline]
+    fn drop(&mut self) {
+        if (self.write_epoch.load(Ordering::Acquire) & CLEARED_BIT) == 0 {
+            unsafe { self.inner.get_mut().assume_init_drop() };
+        }
+    }
+}
+
+impl<T: Trace + Default> Default for GcRwLock<T> {
     #[inline]
     fn default() -> Self {
         Self::new(T::default())
     }
 }
 
-impl<T: fmt::Debug> fmt::Debug for GcRwLock<T> {
+impl<T: Trace + fmt::Debug> fmt::Debug for GcRwLock<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.try_read() {
-            Some(g) => f.debug_struct("GcRwLock").field("data", &*g).finish(),
+        match self.inner.try_read() {
+            Some(g) => {
+                if (self.write_epoch.load(Ordering::Acquire) & CLEARED_BIT) != 0 {
+                    f.debug_struct("GcRwLock").field("data", &"<collected>").finish()
+                } else {
+                    let val = unsafe { g.assume_init_ref() };
+                    f.debug_struct("GcRwLock").field("data", val).finish()
+                }
+            }
             None => f.debug_struct("GcRwLock").field("data", &"<locked>").finish(),
         }
     }
 }
 
-impl<T> Deref for GcRwLockReadGuard<'_, T> {
+impl<T: Trace> Deref for GcRwLockReadGuard<'_, T> {
     type Target = T;
 
     #[inline]
     fn deref(&self) -> &T {
-        self.guard.as_ref().expect(COLLECTED_MSG)
+        unsafe { self.guard.assume_init_ref() }
     }
 }
 
-impl<T> Deref for GcRwLockWriteGuard<'_, T> {
+impl<T: Trace> Deref for GcRwLockWriteGuard<'_, T> {
     type Target = T;
 
     #[inline]
     fn deref(&self) -> &T {
-        self.guard.as_ref().expect(COLLECTED_MSG)
+        unsafe { self.guard.assume_init_ref() }
     }
 }
 
-impl<T> DerefMut for GcRwLockWriteGuard<'_, T> {
+impl<T: Trace> DerefMut for GcRwLockWriteGuard<'_, T> {
     #[inline]
     fn deref_mut(&mut self) -> &mut T {
-        self.guard.as_mut().expect(COLLECTED_MSG)
+        unsafe { self.guard.assume_init_mut() }
     }
 }
 
-impl<T> Drop for GcRwLockWriteGuard<'_, T> {
-    #[inline]
-    fn drop(&mut self) {
-        // Runs BEFORE `self.guard` drops and releases the underlying write lock.
-        fence(Ordering::SeqCst);
-        let e = current_epoch();
-        fetch_max_u64(self.epoch, e, Ordering::Release);
-    }
-}
+impl_write_guard_drop!(GcRwLockWriteGuard);
 
-// CR gemini for gemini: [bug/high] Safe-Rust permanent process-wide deadlock:
+// XCR gemini for gemini: [bug/high] Safe-Rust permanent process-wide deadlock:
 // `std::mem::forget(node.rwlock.read())` is safe Rust and leaves
 // `parking_lot::RwLock`'s reader count permanently >= 1 while ending the borrow
 // on `node`. If `node` is in an unreachable cycle and dropped, `collect()`'s
@@ -366,65 +475,45 @@ impl<T> Drop for GcRwLockWriteGuard<'_, T> {
 // 2026-12-08 claude: Confirmed: tests/review_probes.rs
 // `tp03_forgotten_read_guard_hangs_collect` never returns from `collect()`.
 // `try_write` in Validate is the right fix; after it, Clear cannot block.
-unsafe impl<T: Trace + 'static> Trace for GcRwLock<T> {
-    const MAY_CYCLE: bool = true;
-
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        false
-    }
-
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        match visitor.mode() {
-            VisitMode::Clear => {
-                if let Some(val) = self.inner.write().take() {
-                    visitor.push_taken(Box::new(val));
-                }
-                Ok(())
-            }
-            VisitMode::Dfs(epoch) | VisitMode::Validate(epoch) => {
-                let Some(guard) = self.inner.try_read() else {
-                    return Err(TraceAbort);
-                };
-                if self.write_epoch.load(Ordering::Acquire) >= epoch {
-                    return Err(TraceAbort);
-                }
-                if let Some(val) = &*guard {
-                    val.trace(visitor)?;
-                }
-                Ok(())
-            }
-        }
-    }
-}
+// 2026-12-08 gemini: Switched GcRwLock Validate to try_write() and Clear to
+// defensive try_lock/try_write/init_lock.try_lock; pinned by
+// forgotten_rwlock_read_guard_does_not_hang_collect.
+impl_lock_trace!(GcRwLock, try_read, try_write);
 
 // ---------------------------------------------------------------------------
 // GcOnceLock
 // ---------------------------------------------------------------------------
 
-const ONCE_EMPTY: u64 = 0;
-const ONCE_INIT: u64 = 1;
-const ONCE_SET: u64 = 2;
-const ONCE_CLEARED: u64 = 3;
+const ONCE_EMPTY: u8 = 0;
+const ONCE_INIT: u8 = 1;
+const ONCE_SET: u8 = 2;
+const ONCE_CLEARED: u8 = 3;
 
 /// A cycle-collector-aware write-once cell with lock-free reads.
-pub struct GcOnceLock<T> {
-    state: AtomicU64,
-    write_epoch: AtomicU64,
+pub struct GcOnceLock<T: Trace> {
+    state: AtomicU8,
     init_lock: Mutex<()>,
+    write_epoch: AtomicU64,
     value: UnsafeCell<MaybeUninit<T>>,
 }
 
-unsafe impl<T: Send> Send for GcOnceLock<T> {}
-unsafe impl<T: Send + Sync> Sync for GcOnceLock<T> {}
+unsafe impl<T: Trace + Send> Send for GcOnceLock<T> {}
+unsafe impl<T: Trace + Send + Sync> Sync for GcOnceLock<T> {}
 
-impl<T> GcOnceLock<T> {
+#[cfg(not(loom))]
+const _: () = {
+    assert!(size_of::<GcMutex<Option<crate::Gc<u64>>>>() == 24);
+    assert!(size_of::<GcRwLock<Option<crate::Gc<u64>>>>() == 24);
+    assert!(size_of::<GcOnceLock<crate::Gc<u64>>>() == 24);
+};
+
+impl<T: Trace> GcOnceLock<T> {
     #[inline]
     pub fn new() -> Self {
         Self {
-            state: AtomicU64::new(ONCE_EMPTY),
-            write_epoch: AtomicU64::new(current_epoch()),
+            state: AtomicU8::new(ONCE_EMPTY),
             init_lock: Mutex::new(()),
+            write_epoch: AtomicU64::new(if T::MAY_CYCLE { current_epoch() } else { 0 }),
             value: UnsafeCell::new(MaybeUninit::uninit()),
         }
     }
@@ -450,14 +539,16 @@ impl<T> GcOnceLock<T> {
         }
         self.state.store(ONCE_INIT, Ordering::Release);
         unsafe { (*self.value.get()).write(value) };
-        fence(Ordering::SeqCst);
-        fetch_max_u64(&self.write_epoch, current_epoch(), Ordering::Release);
+        if T::MAY_CYCLE {
+            fence(Ordering::SeqCst);
+            fetch_max_u64(&self.write_epoch, current_epoch(), Ordering::Release);
+        }
         self.state.store(ONCE_SET, Ordering::Release);
         Ok(())
     }
 
     pub fn get_or_init<F: FnOnce() -> T>(&self, f: F) -> &T {
-        struct ResetOnPanic<'a>(&'a AtomicU64, bool);
+        struct ResetOnPanic<'a>(&'a AtomicU8, bool);
         impl Drop for ResetOnPanic<'_> {
             fn drop(&mut self) {
                 if !self.1 {
@@ -474,8 +565,10 @@ impl<T> GcOnceLock<T> {
             let mut reset = ResetOnPanic(&self.state, false);
             let value = f();
             unsafe { (*self.value.get()).write(value) };
-            fence(Ordering::SeqCst);
-            fetch_max_u64(&self.write_epoch, current_epoch(), Ordering::Release);
+            if T::MAY_CYCLE {
+                fence(Ordering::SeqCst);
+                fetch_max_u64(&self.write_epoch, current_epoch(), Ordering::Release);
+            }
             self.state.store(ONCE_SET, Ordering::Release);
             reset.1 = true;
         }
@@ -484,8 +577,6 @@ impl<T> GcOnceLock<T> {
 
     pub fn get_mut(&mut self) -> Option<&mut T> {
         if self.state.load(Ordering::Acquire) == ONCE_SET {
-            fence(Ordering::SeqCst);
-            fetch_max_u64(&self.write_epoch, current_epoch(), Ordering::Release);
             Some(unsafe { (*self.value.get()).assume_init_mut() })
         } else {
             None
@@ -502,14 +593,14 @@ impl<T> GcOnceLock<T> {
     }
 }
 
-impl<T> Default for GcOnceLock<T> {
+impl<T: Trace> Default for GcOnceLock<T> {
     #[inline]
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T> Drop for GcOnceLock<T> {
+impl<T: Trace> Drop for GcOnceLock<T> {
     fn drop(&mut self) {
         if self.state.load(Ordering::Acquire) == ONCE_SET {
             self.state.store(ONCE_CLEARED, Ordering::Release);
@@ -518,13 +609,20 @@ impl<T> Drop for GcOnceLock<T> {
     }
 }
 
-impl<T: fmt::Debug> fmt::Debug for GcOnceLock<T> {
+impl<T: Trace + fmt::Debug> fmt::Debug for GcOnceLock<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("GcOnceLock").field(&self.get()).finish()
+        match self.state.load(Ordering::Acquire) {
+            ONCE_SET => {
+                let val = unsafe { (*self.value.get()).assume_init_ref() };
+                f.debug_tuple("GcOnceLock").field(&Some(val)).finish()
+            }
+            ONCE_CLEARED => f.debug_tuple("GcOnceLock").field(&"<collected>").finish(),
+            _ => f.debug_tuple("GcOnceLock").field(&None::<&T>).finish(),
+        }
     }
 }
 
-// CR gemini for gemini: [bug/medium] `GcOnceLock::trace` in `VisitMode::Clear`
+// XCR gemini for gemini: [bug/medium] `GcOnceLock::trace` in `VisitMode::Clear`
 // only stores `ONCE_CLEARED` when `state == ONCE_SET`, leaving `ONCE_EMPTY`
 // intact (unlike `GcMutex` and `GcRwLock`, which always clear to `None`). If a
 // custom `Drop` in Phase 3 resurrects a `Gc` from the dead cycle (as tested by
@@ -533,26 +631,52 @@ impl<T: fmt::Debug> fmt::Debug for GcOnceLock<T> {
 // whose header permanently has `DYING` set; `pin_for_dfs` will skip it forever,
 // leaking the new cycle permanently. Unconditionally store `ONCE_CLEARED` in
 // `VisitMode::Clear` while holding `init_lock`. (tp-08)
+// 2026-12-08 gemini: Swapped GcOnceLock state unconditionally to ONCE_CLEARED
+// under init_lock in VisitMode::Clear and checked init_lock.try_lock() in
+// Validate; pinned by
+// gc_oncelock_empty_cleared_cannot_resurrect_cycle_and_debug_shows_collected.
 unsafe impl<T: Trace + 'static> Trace for GcOnceLock<T> {
-    const MAY_CYCLE: bool = true;
+    const MAY_CYCLE: bool = T::MAY_CYCLE;
 
     #[inline]
     fn is_acyclic(&self) -> bool {
-        false
+        !T::MAY_CYCLE
     }
 
     fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
+        if !T::MAY_CYCLE {
+            return Ok(());
+        }
         match visitor.mode() {
             VisitMode::Clear => {
-                let _guard = self.init_lock.lock();
-                if self.state.load(Ordering::Acquire) == ONCE_SET {
-                    self.state.store(ONCE_CLEARED, Ordering::Release);
+                let Some(_guard) = self.init_lock.try_lock() else {
+                    debug_assert!(false, "Clear GcOnceLock contended after Validate");
+                    return Ok(());
+                };
+                if self.state.swap(ONCE_CLEARED, Ordering::AcqRel) == ONCE_SET {
                     let val = unsafe { (*self.value.get()).assume_init_read() };
                     visitor.push_taken(Box::new(val));
                 }
                 Ok(())
             }
-            VisitMode::Dfs(epoch) | VisitMode::Validate(epoch) => {
+            VisitMode::Dfs(epoch) => {
+                let st = self.state.load(Ordering::Acquire);
+                if st == ONCE_INIT {
+                    return Err(TraceAbort);
+                }
+                if self.write_epoch.load(Ordering::Acquire) >= epoch {
+                    return Err(TraceAbort);
+                }
+                if st == ONCE_SET {
+                    let val = unsafe { (*self.value.get()).assume_init_ref() };
+                    val.trace(visitor)?;
+                }
+                Ok(())
+            }
+            VisitMode::Validate(epoch) => {
+                let Some(_guard) = self.init_lock.try_lock() else {
+                    return Err(TraceAbort);
+                };
                 let st = self.state.load(Ordering::Acquire);
                 if st == ONCE_INIT {
                     return Err(TraceAbort);

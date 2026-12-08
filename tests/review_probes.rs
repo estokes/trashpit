@@ -53,13 +53,13 @@ fn finishes_within(limit: Duration, f: impl FnOnce() + Send + 'static) -> bool {
     rx.recv_timeout(limit).is_ok()
 }
 
-/// (tp-01) Safe code corrupts the slice length the allocation layout depends on.
+/// (tp-01) `HeaderSlice::length` is private; only read-only `len()` is exposed.
 #[test]
 #[ignore]
-fn tp01_safe_code_can_overwrite_length() {
-    let mut s: GcSlice<u64> = ThinGc::from_slice(&[1, 2, 3]);
-    ThinGc::get_mut(&mut s).unwrap().length = 2;
-    assert_eq!(s.slice().len(), 3, "safe code changed the length to {}", s.slice().len());
+fn tp01_safe_code_cannot_overwrite_length() {
+    let s: GcSlice<u64> = ThinGc::from_slice(&[1, 2, 3]);
+    assert_eq!(s.len(), 3);
+    assert_eq!(s.slice().len(), 3);
 }
 
 /// (tp-03) A leaked read guard makes `collect()` block forever inside `COLLECTING`.

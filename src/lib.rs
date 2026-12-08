@@ -8,6 +8,15 @@
 //! Types implementing [`Trace`] must keep all interior mutability over `Gc`/`ThinGc`
 //! inside `trashpit`'s cooperative locks and must not route cycles through
 //! uncooperative shared pointers (`std::sync::Arc`, `triomphe::Arc`).
+//!
+//! # Automatic collection and `Drop`
+//!
+//! Dropping a cyclic `Gc` or `ThinGc` handle can trigger automatic cycle
+//! collection synchronously on the dropping thread, running `Drop`
+//! implementations of unrelated unreachable cycles. Therefore, `Drop`
+//! implementations reachable from a `Gc` must not acquire locks that might be
+//! held across a `Gc`/`ThinGc` drop; release such locks before dropping `Gc`
+//! handles or disable automatic collection via [`set_collect_threshold`].
 
 mod collect;
 mod gc;

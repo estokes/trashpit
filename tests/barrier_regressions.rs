@@ -8,6 +8,7 @@
 
 use std::{
     sync::{
+        Mutex as StdMutex,
         atomic::{AtomicUsize, Ordering},
         mpsc::{Receiver, Sender, channel},
     },
@@ -31,14 +32,14 @@ struct TwoSlots {
     first: GcMutex<Option<Gc<Holder>>>,
     second: GcMutex<Option<Gc<Holder>>>,
     traces: AtomicUsize,
-    between_slots: GcMutex<(Sender<()>, Receiver<()>)>,
+    between_slots: StdMutex<(Sender<()>, Receiver<()>)>,
 }
 
 unsafe impl Trace for TwoSlots {
     fn trace(&self, v: &mut Visitor<'_>) -> TraceResult {
         self.first.trace(v)?;
         if self.traces.fetch_add(1, Ordering::SeqCst) == 0 {
-            let chan = self.between_slots.lock();
+            let chan = self.between_slots.lock().unwrap();
             chan.0.send(()).unwrap();
             chan.1.recv().unwrap();
         }
@@ -61,7 +62,7 @@ fn handle_moved_between_locks_during_dfs_is_not_counted_twice() {
         first: GcMutex::new(Some(holder.clone())),
         second: GcMutex::new(None),
         traces: AtomicUsize::new(0),
-        between_slots: GcMutex::new((to_mutator, from_mutator)),
+        between_slots: StdMutex::new((to_mutator, from_mutator)),
     });
     *holder.next.lock() = Some(slots.clone());
 

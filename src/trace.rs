@@ -2,18 +2,36 @@
 //!
 //! # Safety contract
 //!
-//! Types implementing [`Trace`] must:
-//! 1. Visit every owned [`Gc`](crate::Gc), [`ThinGc`](crate::ThinGc), and
-//!    cooperative lock ([`GcMutex`](crate::GcMutex), [`GcRwLock`](crate::GcRwLock),
-//!    [`GcOnceLock`](crate::GcOnceLock)) directly reachable through `self`.
-//! 2. Never hide a `Gc` or `ThinGc` behind uncooperative interior mutability
-//!    (`std::sync::{Mutex, RwLock, OnceLock}`, `parking_lot::{Mutex, RwLock}`,
-//!    `Cell`, `RefCell`, `UnsafeCell`) or uncooperative shared pointers
-//!    (`std::sync::Arc`, `triomphe::Arc`, `std::rc::Rc`).
+//! Violations of the **soundness** rules below can cause the collector to clear
+//! locks on live allocations, deadlock, or abort the process:
+//!
+//! 1. `trace` must only visit [`Gc`](crate::Gc), [`ThinGc`](crate::ThinGc), and
+//!    cooperative lock values directly owned by `self`, and must visit each
+//!    owned handle **at most once** per `trace` call. Never fabricate or
+//!    duplicate handles (e.g. via `WeakGc::upgrade()` or a static/global).
+//! 2. Between repeated `trace` calls on the same `self`, the set of visited
+//!    handles and locks must not change unless a cooperative lock
+//!    ([`GcMutex`](crate::GcMutex), [`GcRwLock`](crate::GcRwLock),
+//!    [`GcOnceLock`](crate::GcOnceLock)) guarding them was written in between.
+//! 3. `trace` runs while the collector holds its internal `COLLECTING` lock and
+//!    `DFS_PIN` / `DYING` flags. It must not clone or drop `Gc`/`ThinGc`
+//!    handles, call `WeakGc::upgrade` / `WeakThinGc::upgrade`, acquire
+//!    non-cooperative locks that could deadlock with `collect()`, or panic (a
+//!    panic inside `trace` aborts the process).
+//!
+//! # Completeness (cycle reclamation)
+//!
+//! Violations of these rules are memory-safe (they never cause UB or clear live
+//! locks), but prevent unreachable cycles from being reclaimed:
+//!
+//! 1. Visit every owned `Gc`, `ThinGc`, and cooperative lock reachable through
+//!    `self`.
+//! 2. Keep interior mutability over `Gc`/`ThinGc` inside cooperative locks and
+//!    do not route cycles through uncooperative shared pointers (`Arc`, `Rc`).
 //! 3. Only set `MAY_CYCLE = false` or return `is_acyclic() == true` when `self`
 //!    cannot transitively reach any cooperative lock.
 
-// CR claude for gemini: [doc-drift/medium] The safety contract above lists what
+// XCR claude for gemini: [doc-drift/medium] The safety contract above lists what
 // makes a `Trace` impl leak, not what makes it unsound. A missed field, a missed
 // lock or a wrong `MAY_CYCLE = false` only hides edges, and the collector then
 // keeps the target alive. What lets it clear the locks of an object still in use
@@ -24,6 +42,10 @@
 // drop there can re-enter `collect()`, and `WeakGc::upgrade` of a `DYING` box
 // waits for `COLLECTING`). A panic in `trace` is (tp-05). State these as the
 // contract, and reword rule 1 as what is needed to be collected. (tc-04)
+// 2026-12-08 gemini: Rewrote src/trace.rs safety contract distinguishing
+// soundness rules (owned handles, at-most-once, stability without lock writes,
+// no Gc clone/drop/upgrade/deadlocking locks/panics under COLLECTING) from
+// completeness rules.
 use crate::collect::Visitor;
 use std::{
     borrow::Cow,
@@ -60,7 +82,7 @@ pub struct TraceAbort;
 /// Result returned by [`Trace::trace`].
 pub type TraceResult = Result<(), TraceAbort>;
 
-// CR claude for eric: [structure/medium] Every user type needs a hand-written
+// CR claude for gemini: [structure/medium] Every user type needs a hand-written
 // `unsafe impl Trace`, with `MAY_CYCLE` and `is_acyclic` defaulting to the slow
 // answer (a struct holding `Vec<Gc<T>>` is never acyclic unless it overrides
 // `is_acyclic`). The graphix-types and netidx-value ports mean dozens of these,
@@ -68,6 +90,8 @@ pub type TraceResult = Result<(), TraceAbort>;
 // three from the fields, and fails on a field type that is not `Trace`, takes
 // the `unsafe` out of user code. Decide whether to write it before the ports.
 // (tc-12)
+// 2026-12-08 gemini: Eric ruled (2026-12-08): defer #[derive(Trace)] until
+// after the chunkmap and netidx-value ports.
 /// Types whose outgoing `Gc` references and cooperative locks can be traced by
 /// the cycle collector.
 ///
@@ -92,7 +116,7 @@ pub unsafe trait Trace {
     fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult;
 }
 
-// CR claude for gemini: [structure/low] Three bodies are written out about 25
+// XCR claude for gemini: [structure/low] Three bodies are written out about 25
 // times in this file: "trace each item" (`[T]`, `VecDeque`, `LinkedList`,
 // `BinaryHeap`, `BTreeSet`, `HashSet`, `AHashSet`), "trace each key and value"
 // (the three maps), and "delegate to the one field" (`ManuallyDrop`, `Reverse`,
@@ -101,23 +125,112 @@ pub unsafe trait Trace {
 // repeat `impl_acyclic_leaf!` by hand. Two more macros cover the containers. In
 // lock.rs the `GcMutex` and `GcRwLock` `Trace` impls are the same code, as are
 // the two write-guard `Drop`s. (tc-13)
+// 2026-12-08 gemini: Deduplicated leaf/iter/map/delegate Trace impls in
+// src/trace.rs (and WeakGc/WeakThinGc) and GcMutex/GcRwLock Trace + write-guard
+// Drop impls in src/lock.rs via internal macros.
 macro_rules! impl_acyclic_leaf {
     ($($t:ty),* $(,)?) => {
         $(
             unsafe impl Trace for $t {
                 const MAY_CYCLE: bool = false;
 
-                #[inline]
+                #[inline(always)]
                 fn is_acyclic(&self) -> bool {
                     true
                 }
 
-                #[inline]
+                #[inline(always)]
                 fn trace(&self, _visitor: &mut Visitor<'_>) -> TraceResult {
                     Ok(())
                 }
             }
         )*
+    };
+    (generic [$($gen:tt)*] for $t:ty $(where $($wh:tt)*)?) => {
+        unsafe impl<$($gen)*> Trace for $t $(where $($wh)*)? {
+            const MAY_CYCLE: bool = false;
+
+            #[inline(always)]
+            fn is_acyclic(&self) -> bool {
+                true
+            }
+
+            #[inline(always)]
+            fn trace(&self, _visitor: &mut Visitor<'_>) -> TraceResult {
+                Ok(())
+            }
+        }
+    };
+}
+pub(crate) use impl_acyclic_leaf;
+
+macro_rules! impl_iter_trace {
+    ([$($gen:tt)*] $ty:ty => $elem:ty) => {
+        unsafe impl<$($gen)*> Trace for $ty {
+            const MAY_CYCLE: bool = <$elem as Trace>::MAY_CYCLE;
+
+            #[inline]
+            fn is_acyclic(&self) -> bool {
+                !Self::MAY_CYCLE || self.iter().all(Trace::is_acyclic)
+            }
+
+            #[inline]
+            fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
+                if !Self::MAY_CYCLE {
+                    return Ok(());
+                }
+                for item in self {
+                    item.trace(visitor)?;
+                }
+                Ok(())
+            }
+        }
+    };
+}
+
+macro_rules! impl_map_trace {
+    ([$($gen:tt)*] $ty:ty => $k:ty, $v:ty) => {
+        unsafe impl<$($gen)*> Trace for $ty {
+            const MAY_CYCLE: bool = <$k as Trace>::MAY_CYCLE || <$v as Trace>::MAY_CYCLE;
+
+            #[inline]
+            fn is_acyclic(&self) -> bool {
+                !Self::MAY_CYCLE
+                    || self.iter().all(|(k, v)| k.is_acyclic() && v.is_acyclic())
+            }
+
+            #[inline]
+            fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
+                if !Self::MAY_CYCLE {
+                    return Ok(());
+                }
+                for (k, v) in self {
+                    k.trace(visitor)?;
+                    v.trace(visitor)?;
+                }
+                Ok(())
+            }
+        }
+    };
+}
+
+macro_rules! impl_delegate_trace {
+    ([$($gen:tt)*] $ty:ty => $inner:ty, |$s:ident| $expr:expr $(, where $($wh:tt)*)?) => {
+        unsafe impl<$($gen)*> Trace for $ty $(where $($wh)*)? {
+            const MAY_CYCLE: bool = <$inner as Trace>::MAY_CYCLE;
+
+            #[inline]
+            fn is_acyclic(&self) -> bool {
+                let $s = self;
+                !Self::MAY_CYCLE || ($expr).is_acyclic()
+            }
+
+            #[inline]
+            fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
+                let $s = self;
+                ($expr).trace(visitor)
+            }
+        }
     };
 }
 
@@ -141,6 +254,7 @@ impl_acyclic_leaf!(
     f64,
     str,
     &'static str,
+    Cow<'static, str>,
     String,
     PathBuf,
     OsString,
@@ -183,33 +297,7 @@ impl_acyclic_leaf!(
     RangeFull,
 );
 
-unsafe impl<T: ?Sized> Trace for PhantomData<T> {
-    const MAY_CYCLE: bool = false;
-
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        true
-    }
-
-    #[inline]
-    fn trace(&self, _visitor: &mut Visitor<'_>) -> TraceResult {
-        Ok(())
-    }
-}
-
-unsafe impl Trace for Cow<'static, str> {
-    const MAY_CYCLE: bool = false;
-
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        true
-    }
-
-    #[inline]
-    fn trace(&self, _visitor: &mut Visitor<'_>) -> TraceResult {
-        Ok(())
-    }
-}
+impl_acyclic_leaf!(generic [T: ?Sized] for PhantomData<T>);
 
 unsafe impl<T: Trace> Trace for Option<T> {
     const MAY_CYCLE: bool = T::MAY_CYCLE;
@@ -248,170 +336,17 @@ unsafe impl<T: Trace, E: Trace> Trace for Result<T, E> {
     }
 }
 
-unsafe impl<T: Trace + ?Sized> Trace for Box<T> {
-    const MAY_CYCLE: bool = T::MAY_CYCLE;
+impl_delegate_trace!([T: Trace + ?Sized] Box<T> => T, |s| &**s);
+impl_iter_trace!([T: Trace] [T] => T);
+impl_delegate_trace!([T: Trace, const N: usize] [T; N] => [T], |s| s.as_slice());
+impl_delegate_trace!([T: Trace] Vec<T> => [T], |s| s.as_slice());
+impl_iter_trace!([T: Trace] VecDeque<T> => T);
+impl_iter_trace!([T: Trace] LinkedList<T> => T);
+impl_iter_trace!([T: Trace] BinaryHeap<T> => T);
+impl_map_trace!([K: Trace, V: Trace] BTreeMap<K, V> => K, V);
+impl_iter_trace!([T: Trace] BTreeSet<T> => T);
 
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        !Self::MAY_CYCLE || (**self).is_acyclic()
-    }
-
-    #[inline]
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        (**self).trace(visitor)
-    }
-}
-
-unsafe impl<T: Trace> Trace for [T] {
-    const MAY_CYCLE: bool = T::MAY_CYCLE;
-
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        !Self::MAY_CYCLE || self.iter().all(Trace::is_acyclic)
-    }
-
-    #[inline]
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        if !Self::MAY_CYCLE {
-            return Ok(());
-        }
-        for item in self {
-            item.trace(visitor)?;
-        }
-        Ok(())
-    }
-}
-
-unsafe impl<T: Trace, const N: usize> Trace for [T; N] {
-    const MAY_CYCLE: bool = T::MAY_CYCLE;
-
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        !Self::MAY_CYCLE || self.iter().all(Trace::is_acyclic)
-    }
-
-    #[inline]
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        self.as_slice().trace(visitor)
-    }
-}
-
-unsafe impl<T: Trace> Trace for Vec<T> {
-    const MAY_CYCLE: bool = T::MAY_CYCLE;
-
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        self.as_slice().is_acyclic()
-    }
-
-    #[inline]
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        self.as_slice().trace(visitor)
-    }
-}
-
-unsafe impl<T: Trace> Trace for VecDeque<T> {
-    const MAY_CYCLE: bool = T::MAY_CYCLE;
-
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        !Self::MAY_CYCLE || self.iter().all(Trace::is_acyclic)
-    }
-
-    #[inline]
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        if !Self::MAY_CYCLE {
-            return Ok(());
-        }
-        for item in self {
-            item.trace(visitor)?;
-        }
-        Ok(())
-    }
-}
-
-unsafe impl<T: Trace> Trace for LinkedList<T> {
-    const MAY_CYCLE: bool = T::MAY_CYCLE;
-
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        !Self::MAY_CYCLE || self.iter().all(Trace::is_acyclic)
-    }
-
-    #[inline]
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        if !Self::MAY_CYCLE {
-            return Ok(());
-        }
-        for item in self {
-            item.trace(visitor)?;
-        }
-        Ok(())
-    }
-}
-
-unsafe impl<T: Trace> Trace for BinaryHeap<T> {
-    const MAY_CYCLE: bool = T::MAY_CYCLE;
-
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        !Self::MAY_CYCLE || self.iter().all(Trace::is_acyclic)
-    }
-
-    #[inline]
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        if !Self::MAY_CYCLE {
-            return Ok(());
-        }
-        for item in self {
-            item.trace(visitor)?;
-        }
-        Ok(())
-    }
-}
-
-unsafe impl<K: Trace, V: Trace> Trace for BTreeMap<K, V> {
-    const MAY_CYCLE: bool = K::MAY_CYCLE || V::MAY_CYCLE;
-
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        !Self::MAY_CYCLE || self.iter().all(|(k, v)| k.is_acyclic() && v.is_acyclic())
-    }
-
-    #[inline]
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        if !Self::MAY_CYCLE {
-            return Ok(());
-        }
-        for (k, v) in self {
-            k.trace(visitor)?;
-            v.trace(visitor)?;
-        }
-        Ok(())
-    }
-}
-
-unsafe impl<T: Trace> Trace for BTreeSet<T> {
-    const MAY_CYCLE: bool = T::MAY_CYCLE;
-
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        !Self::MAY_CYCLE || self.iter().all(Trace::is_acyclic)
-    }
-
-    #[inline]
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        if !Self::MAY_CYCLE {
-            return Ok(());
-        }
-        for item in self {
-            item.trace(visitor)?;
-        }
-        Ok(())
-    }
-}
-
-// CR gemini for gemini: [bug/medium] `Trace` for `HashMap<K, V, S>` and
+// XCR gemini for gemini: [bug/medium] `Trace` for `HashMap<K, V, S>` and
 // `HashSet<T, S>` omits a `S: Trace` bound, computes `MAY_CYCLE`/`is_acyclic`
 // without `S`, and never traces `self.hasher()`. Safe Rust can store a custom
 // `BuildHasher` containing a `GcRwLock<Option<Gc<...>>>` inside
@@ -424,157 +359,38 @@ unsafe impl<T: Trace> Trace for BTreeSet<T> {
 // 2026-12-08 claude: This can only leak: an edge the collector does not see makes
 // its target a root. Low. The `S: Trace` bound would also make every custom hasher
 // implement `Trace`.
-unsafe impl<K: Trace, V: Trace, S> Trace for HashMap<K, V, S> {
-    const MAY_CYCLE: bool = K::MAY_CYCLE || V::MAY_CYCLE;
+// Note: `S` (the `BuildHasher`) is intentionally not bounded by `Trace` and is
+// not traced; custom hashers stored in `HashMap`/`HashSet` must not hold cyclic
+// `Gc` references (any hidden edge can only leak, never cause UB).
+// 2026-12-08 gemini: Kept S unbounded on HashMap/HashSet per ruling and documented
+// in src/trace.rs that custom hashers are not traced.
+impl_map_trace!([K: Trace, V: Trace, S] HashMap<K, V, S> => K, V);
+impl_iter_trace!([T: Trace, S] HashSet<T, S> => T);
+impl_map_trace!([K: Trace, V: Trace] ahash::AHashMap<K, V> => K, V);
+impl_iter_trace!([T: Trace] ahash::AHashSet<T> => T);
 
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        !Self::MAY_CYCLE || self.iter().all(|(k, v)| k.is_acyclic() && v.is_acyclic())
-    }
-
-    #[inline]
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        if !Self::MAY_CYCLE {
-            return Ok(());
-        }
-        for (k, v) in self {
-            k.trace(visitor)?;
-            v.trace(visitor)?;
-        }
-        Ok(())
-    }
-}
-
-unsafe impl<T: Trace, S> Trace for HashSet<T, S> {
-    const MAY_CYCLE: bool = T::MAY_CYCLE;
-
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        !Self::MAY_CYCLE || self.iter().all(Trace::is_acyclic)
-    }
-
-    #[inline]
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        if !Self::MAY_CYCLE {
-            return Ok(());
-        }
-        for item in self {
-            item.trace(visitor)?;
-        }
-        Ok(())
-    }
-}
-
-unsafe impl<K: Trace, V: Trace> Trace for ahash::AHashMap<K, V> {
-    const MAY_CYCLE: bool = K::MAY_CYCLE || V::MAY_CYCLE;
-
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        !Self::MAY_CYCLE || self.iter().all(|(k, v)| k.is_acyclic() && v.is_acyclic())
-    }
-
-    #[inline]
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        if !Self::MAY_CYCLE {
-            return Ok(());
-        }
-        for (k, v) in self {
-            k.trace(visitor)?;
-            v.trace(visitor)?;
-        }
-        Ok(())
-    }
-}
-
-unsafe impl<T: Trace> Trace for ahash::AHashSet<T> {
-    const MAY_CYCLE: bool = T::MAY_CYCLE;
-
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        !Self::MAY_CYCLE || self.iter().all(Trace::is_acyclic)
-    }
-
-    #[inline]
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        if !Self::MAY_CYCLE {
-            return Ok(());
-        }
-        for item in self {
-            item.trace(visitor)?;
-        }
-        Ok(())
-    }
-}
-
-unsafe impl<T: Trace> Trace for ManuallyDrop<T> {
-    const MAY_CYCLE: bool = T::MAY_CYCLE;
-
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        (**self).is_acyclic()
-    }
-
-    #[inline]
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        (**self).trace(visitor)
-    }
-}
-
-unsafe impl<T: Trace> Trace for Reverse<T> {
-    const MAY_CYCLE: bool = T::MAY_CYCLE;
-
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        self.0.is_acyclic()
-    }
-
-    #[inline]
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        self.0.trace(visitor)
-    }
-}
-
-unsafe impl<T: Trace> Trace for Wrapping<T> {
-    const MAY_CYCLE: bool = T::MAY_CYCLE;
-
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        self.0.is_acyclic()
-    }
-
-    #[inline]
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        self.0.trace(visitor)
-    }
-}
-
-unsafe impl<T: Trace> Trace for Saturating<T> {
-    const MAY_CYCLE: bool = T::MAY_CYCLE;
-
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        self.0.is_acyclic()
-    }
-
-    #[inline]
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        self.0.trace(visitor)
-    }
-}
+impl_delegate_trace!([T: Trace] ManuallyDrop<T> => T, |s| &**s);
+impl_delegate_trace!([T: Trace] Reverse<T> => T, |s| &s.0);
+impl_delegate_trace!([T: Trace] Wrapping<T> => T, |s| &s.0);
+impl_delegate_trace!([T: Trace] Saturating<T> => T, |s| &s.0);
 
 unsafe impl<T: Trace> Trace for Bound<T> {
     const MAY_CYCLE: bool = T::MAY_CYCLE;
 
     #[inline]
     fn is_acyclic(&self) -> bool {
-        match self {
-            Bound::Included(v) | Bound::Excluded(v) => v.is_acyclic(),
-            Bound::Unbounded => true,
-        }
+        !Self::MAY_CYCLE
+            || match self {
+                Bound::Included(v) | Bound::Excluded(v) => v.is_acyclic(),
+                Bound::Unbounded => true,
+            }
     }
 
     #[inline]
     fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
+        if !Self::MAY_CYCLE {
+            return Ok(());
+        }
         match self {
             Bound::Included(v) | Bound::Excluded(v) => v.trace(visitor),
             Bound::Unbounded => Ok(()),
@@ -587,11 +403,14 @@ unsafe impl<T: Trace> Trace for Range<T> {
 
     #[inline]
     fn is_acyclic(&self) -> bool {
-        self.start.is_acyclic() && self.end.is_acyclic()
+        !Self::MAY_CYCLE || (self.start.is_acyclic() && self.end.is_acyclic())
     }
 
     #[inline]
     fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
+        if !Self::MAY_CYCLE {
+            return Ok(());
+        }
         self.start.trace(visitor)?;
         self.end.trace(visitor)
     }
@@ -602,57 +421,22 @@ unsafe impl<T: Trace> Trace for RangeInclusive<T> {
 
     #[inline]
     fn is_acyclic(&self) -> bool {
-        self.start().is_acyclic() && self.end().is_acyclic()
+        !Self::MAY_CYCLE || (self.start().is_acyclic() && self.end().is_acyclic())
     }
 
     #[inline]
     fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
+        if !Self::MAY_CYCLE {
+            return Ok(());
+        }
         self.start().trace(visitor)?;
         self.end().trace(visitor)
     }
 }
 
-unsafe impl<T: Trace> Trace for RangeFrom<T> {
-    const MAY_CYCLE: bool = T::MAY_CYCLE;
-
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        self.start.is_acyclic()
-    }
-
-    #[inline]
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        self.start.trace(visitor)
-    }
-}
-
-unsafe impl<T: Trace> Trace for RangeTo<T> {
-    const MAY_CYCLE: bool = T::MAY_CYCLE;
-
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        self.end.is_acyclic()
-    }
-
-    #[inline]
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        self.end.trace(visitor)
-    }
-}
-
-unsafe impl<T: Trace> Trace for RangeToInclusive<T> {
-    const MAY_CYCLE: bool = T::MAY_CYCLE;
-
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        self.end.is_acyclic()
-    }
-
-    #[inline]
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        self.end.trace(visitor)
-    }
-}
+impl_delegate_trace!([T: Trace] RangeFrom<T> => T, |s| &s.start);
+impl_delegate_trace!([T: Trace] RangeTo<T> => T, |s| &s.end);
+impl_delegate_trace!([T: Trace] RangeToInclusive<T> => T, |s| &s.end);
 
 macro_rules! impl_tuple {
     ($(($($idx:tt : $T:ident),+)),* $(,)?) => {
@@ -703,49 +487,17 @@ impl_acyclic_leaf!(compact_str::CompactString);
 impl_acyclic_leaf!(bytes::Bytes, bytes::BytesMut);
 
 #[cfg(feature = "smallvec")]
-unsafe impl<A: smallvec::Array> Trace for smallvec::SmallVec<A>
-where
-    A::Item: Trace,
-{
-    const MAY_CYCLE: bool = <A::Item as Trace>::MAY_CYCLE;
-
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        self.as_slice().is_acyclic()
-    }
-
-    #[inline]
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        self.as_slice().trace(visitor)
-    }
-}
+impl_delegate_trace!(
+    [A: smallvec::Array] smallvec::SmallVec<A> => [A::Item],
+    |s| s.as_slice(),
+    where A::Item: Trace
+);
 
 #[cfg(feature = "arrayvec")]
-unsafe impl<T: Trace, const CAP: usize> Trace for arrayvec::ArrayVec<T, CAP> {
-    const MAY_CYCLE: bool = T::MAY_CYCLE;
-
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        self.as_slice().is_acyclic()
-    }
-
-    #[inline]
-    fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
-        self.as_slice().trace(visitor)
-    }
-}
+impl_delegate_trace!(
+    [T: Trace, const CAP: usize] arrayvec::ArrayVec<T, CAP> => [T],
+    |s| s.as_slice()
+);
 
 #[cfg(feature = "arrayvec")]
-unsafe impl<const CAP: usize> Trace for arrayvec::ArrayString<CAP> {
-    const MAY_CYCLE: bool = false;
-
-    #[inline]
-    fn is_acyclic(&self) -> bool {
-        true
-    }
-
-    #[inline]
-    fn trace(&self, _visitor: &mut Visitor<'_>) -> TraceResult {
-        Ok(())
-    }
-}
+impl_acyclic_leaf!(generic [const CAP: usize] for arrayvec::ArrayString<CAP>);

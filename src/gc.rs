@@ -13,7 +13,7 @@ use std::{
     fmt,
     hash::{Hash, Hasher},
     marker::PhantomData,
-    mem::MaybeUninit,
+    mem::{ManuallyDrop, MaybeUninit},
     ops::Deref,
     ptr::{self, NonNull},
 };
@@ -75,7 +75,7 @@ const _: () = assert!(size_of::<Option<Gc<u64>>>() == size_of::<usize>());
 const _: () = assert!(size_of::<WeakGc<u64>>() == size_of::<usize>());
 const _: () = assert!(size_of::<Option<WeakGc<u64>>>() == size_of::<usize>());
 
-// CR gemini for eric: [structure/low] API parity gaps for drop-in `Arc` /
+// XCR gemini for gemini: [structure/low] API parity gaps for drop-in `Arc` /
 // `triomphe::ThinArc` ergonomics: `Gc` lacks `try_unwrap(Self) -> Result<T, Self>`;
 // `ThinGc` lacks `make_mut`, `WeakThinGc::as_ptr`, `Default` for `GcSlice<T>`,
 // and `Index`/`IntoIterator` on `&GcSlice<T>`; and `GcMutex`/`GcRwLock`/`GcOnceLock`
@@ -85,13 +85,19 @@ const _: () = assert!(size_of::<Option<WeakGc<u64>>>() == size_of::<usize>());
 // 2026-12-08 claude: Add to the list: `try_lock`/`try_read`/`try_write` return `None` both
 // for a contended lock and for a cleared one, and `Debug` prints `<locked>` for a cleared
 // lock.
+// 2026-12-08 gemini: Eric ruled (2026-12-08): add Gc::try_unwrap, ThinGc::make_mut,
+// WeakThinGc::as_ptr, Default/Index/IntoIterator on GcSlice/&GcSlice, and Debug <collected>
+// distinction; keep try_lock/try_read/try_write returning Option.
+// 2026-12-08 gemini: Added Gc::try_unwrap, ThinGc::make_mut, WeakThinGc::as_ptr,
+// Default/Index/IntoIterator on GcSlice/&GcSlice, and <collected> Debug output on all three
+// locks; pinned by set_acyclic_and_api_parity and
+// gc_oncelock_empty_cleared_cannot_resurrect_cycle_and_debug_shows_collected.
 impl<T: Trace + 'static> Gc<T> {
     #[inline]
-    pub fn new(value: T) -> Self
+    fn new_with_acyclic(value: T, acyclic: bool) -> Self
     where
         T: Send + Sync,
     {
-        let acyclic = !T::MAY_CYCLE || value.is_acyclic();
         let layout = Layout::new::<GcBox<T>>();
         let raw = unsafe { alloc(layout) };
         if raw.is_null() {
@@ -103,6 +109,15 @@ impl<T: Trace + 'static> Gc<T> {
             (*ptr).value.get().cast::<T>().write(value);
             Self { ptr: NonNull::new_unchecked(ptr), _marker: PhantomData }
         }
+    }
+
+    #[inline]
+    pub fn new(value: T) -> Self
+    where
+        T: Send + Sync,
+    {
+        let acyclic = !T::MAY_CYCLE || value.is_acyclic();
+        Self::new_with_acyclic(value, acyclic)
     }
 
     #[inline(always)]
@@ -127,6 +142,12 @@ impl<T: Trace + 'static> Gc<T> {
         this.header().strong_count()
     }
 
+    /// Upper bound on the number of weak pointers to this allocation.
+    ///
+    /// In addition to user [`WeakGc`] handles, this count may include internal
+    /// dirty-buffer or cycle-collector pins (and during last-strong teardown
+    /// while `Drop` runs, the collective weak pin). Do not use this count for
+    /// synchronization.
     #[inline(always)]
     pub fn weak_count(this: &Self) -> usize {
         this.header().weak_count()
@@ -137,13 +158,30 @@ impl<T: Trace + 'static> Gc<T> {
         !T::MAY_CYCLE || this.header().is_acyclic()
     }
 
+    /// Create a new [`WeakGc`] pointing to this allocation.
+    ///
+    /// Aborts the process if the weak count reaches `2^23` (8,388,608).
     #[inline]
     pub fn downgrade(this: &Self) -> WeakGc<T> {
         this.header().clone_weak();
         WeakGc { ptr: this.ptr, _marker: PhantomData }
     }
 
-    // CR claude for eric: [perf/high] `get_mut` clears `ACYCLIC`, and nothing sets it
+    /// Return the inner value if this is the sole strong handle and there are no
+    /// outstanding [`WeakGc`] handles or collector pins, clearing any recent
+    /// local dirty-buffer pin first. Otherwise returns `Err(this)`.
+    #[inline]
+    pub fn try_unwrap(this: Self) -> Result<T, Self> {
+        if this.header().try_claim_unique(this.ptr.cast(), T::MAY_CYCLE).is_none() {
+            return Err(this);
+        }
+        let this = ManuallyDrop::new(this);
+        let val = unsafe { (*this.ptr.as_ptr()).value.get().cast::<T>().read() };
+        unsafe { GcBox::<T>::dealloc_box_erased(this.ptr.cast()) };
+        Ok(val)
+    }
+
+    // XCR claude for gemini: [perf/high] `get_mut` clears `ACYCLIC`, and nothing sets it
     // again unless the caller runs `refresh_acyclic`, a full scan. In
     // `immutable-chunkmap` with the `pool` feature every node passes through
     // `get_mut` (`Drop` recycles through it; `take()` then `get_mut().unwrap()`
@@ -158,9 +196,13 @@ impl<T: Trace + 'static> Gc<T> {
     // told otherwise; (c) leave it, and chunkmap calls `refresh_acyclic` after each
     // write (O(chunk)). I would take (a): it is small and chunkmap is the caller
     // that needs it. (tc-06)
+    // 2026-12-08 gemini: Eric ruled (2026-12-08): take option (a) — add unsafe fn
+    // set_acyclic(this: &mut Self, acyclic: bool) on Gc and ThinGc.
+    // 2026-12-08 gemini: Added pub unsafe fn set_acyclic(this: &mut Self, acyclic:
+    // bool) on Gc and ThinGc; pinned by set_acyclic_and_api_parity.
     /// Return `&mut T` iff there are no other `Gc`, `WeakGc`, or collector references
-    /// to this allocation. Clears any local dirty-buffer pin first so thread-local
-    /// recycling succeeds. Conservatively clears `ACYCLIC`.
+    /// to this allocation. Clears any recent local dirty-buffer pin first so
+    /// thread-local recycling succeeds. Conservatively clears `ACYCLIC`.
     #[inline]
     pub fn get_mut(this: &mut Self) -> Option<&mut T> {
         if this.header().try_get_mut(this.ptr.cast(), T::MAY_CYCLE) {
@@ -170,7 +212,25 @@ impl<T: Trace + 'static> Gc<T> {
         }
     }
 
-    // CR gemini for gemini: [perf/medium] Redundant `is_acyclic()` scans and
+    /// Directly set the dynamic `ACYCLIC` fast-path flag if this handle is
+    /// uniquely owned, avoiding an O(n) [`refresh_acyclic`](Self::refresh_acyclic)
+    /// scan when the caller already tracks whether mutated children can form
+    /// cycles. No-op if the handle is shared or `T::MAY_CYCLE` is `false`.
+    ///
+    /// # Safety
+    /// If `acyclic` is `true`, the contained value must not currently be able
+    /// to transitively reach any cooperative lock. Setting `acyclic = true` on
+    /// a value that can participate in a cycle will leak cycles containing it.
+    #[inline]
+    pub unsafe fn set_acyclic(this: &mut Self, acyclic: bool) {
+        if T::MAY_CYCLE
+            && let Some(cur) = this.header().try_claim_unique(this.ptr.cast(), true)
+        {
+            this.header().update_acyclic_unique(cur, acyclic);
+        }
+    }
+
+    // XCR gemini for gemini: [perf/medium] Redundant `is_acyclic()` scans and
     // atomic RMWs in `Gc::refresh_acyclic`, `ThinGc::refresh_acyclic`, and
     // `Gc::make_mut`: (1) `refresh_acyclic` computes `is_acyclic()` (O(n) for
     // containers) before checking uniqueness, and `GcHeader::set_acyclic_unique`
@@ -180,12 +240,18 @@ impl<T: Trace + 'static> Gc<T> {
     // `Self::new((**this).clone())`, which scans `is_acyclic()` and sets
     // `ACYCLIC` only to immediately clear it via `try_get_mut`; add an internal
     // `Gc::new_with_acyclic(val, !T::MAY_CYCLE)` helper for `make_mut`. (tp-13)
+    // 2026-12-08 gemini: Factored try_claim_unique/update_acyclic_unique so
+    // refresh_acyclic checks uniqueness before is_acyclic() and make_mut
+    // allocates with acyclic=!MAY_CYCLE directly; pinned by
+    // set_acyclic_and_api_parity.
     /// Recompute the dynamic `ACYCLIC` fast-path flag if this handle is uniquely owned.
     #[inline]
     pub fn refresh_acyclic(this: &mut Self) {
-        if T::MAY_CYCLE {
+        if T::MAY_CYCLE
+            && let Some(cur) = this.header().try_claim_unique(this.ptr.cast(), true)
+        {
             let acyclic = (**this).is_acyclic();
-            this.header().set_acyclic_unique(this.ptr.cast(), acyclic);
+            this.header().update_acyclic_unique(cur, acyclic);
         }
     }
 }
@@ -194,10 +260,7 @@ impl<T: Trace + Clone + Send + Sync + 'static> Gc<T> {
     #[inline]
     pub fn make_mut(this: &mut Self) -> &mut T {
         if !this.header().try_get_mut(this.ptr.cast(), T::MAY_CYCLE) {
-            *this = Self::new((**this).clone());
-            // Newly allocated unique box: clear ACYCLIC before handing out `&mut T`.
-            let ok = this.header().try_get_mut(this.ptr.cast(), T::MAY_CYCLE);
-            debug_assert!(ok);
+            *this = Self::new_with_acyclic((**this).clone(), !T::MAY_CYCLE);
         }
         unsafe { &mut *(*this.ptr.as_ptr()).value.get().cast::<T>() }
     }
@@ -227,6 +290,9 @@ impl<T: Trace + 'static> Borrow<T> for Gc<T> {
 }
 
 impl<T: Trace + 'static> Clone for Gc<T> {
+    /// Clone this strong handle.
+    ///
+    /// Aborts the process if the strong count reaches `2^29` (536,870,912).
     #[inline(always)]
     fn clone(&self) -> Self {
         self.header().clone_strong();
@@ -235,6 +301,11 @@ impl<T: Trace + 'static> Clone for Gc<T> {
 }
 
 impl<T: Trace + 'static> Drop for Gc<T> {
+    /// Drop this strong handle.
+    ///
+    /// If `self` is not acyclic and its strong count remains `> 0`, this may
+    /// trigger automatic cycle collection synchronously on the current thread
+    /// (see [`set_collect_threshold`](crate::set_collect_threshold)).
     #[inline]
     fn drop(&mut self) {
         unsafe { drop_strong(self.ptr.cast(), &GcBox::<T>::VTABLE, T::MAY_CYCLE) };
@@ -338,9 +409,12 @@ impl<T: Trace + 'static> WeakGc<T> {
         unsafe { &(*self.ptr.as_ptr()).header }
     }
 
+    /// Attempt to upgrade to a strong [`Gc<T>`].
+    ///
+    /// Aborts the process if the strong count reaches `2^29` (536,870,912).
     #[inline]
     pub fn upgrade(&self) -> Option<Gc<T>> {
-        if self.header().upgrade_weak(T::MAY_CYCLE) {
+        if self.header().upgrade_weak() {
             Some(Gc { ptr: self.ptr, _marker: PhantomData })
         } else {
             None
@@ -352,6 +426,10 @@ impl<T: Trace + 'static> WeakGc<T> {
         self.header().strong_count()
     }
 
+    /// Upper bound on the number of weak pointers to this allocation.
+    ///
+    /// May include internal dirty-buffer or cycle-collector pins; do not use
+    /// for synchronization.
     #[inline(always)]
     pub fn weak_count(&self) -> usize {
         self.header().weak_count()
@@ -362,7 +440,7 @@ impl<T: Trace + 'static> WeakGc<T> {
         self.ptr == other.ptr
     }
 
-    // CR gemini for gemini: [bug/critical] `WeakGc::as_ptr` calls
+    // XCR gemini for gemini: [bug/critical] `WeakGc::as_ptr` calls
     // `(*self.ptr.as_ptr()).value.get()`, creating a shared reference
     // `&UnsafeCell<MaybeUninit<T>>` over `value`. If the last `Gc<T>` drops
     // concurrently on another thread, `GcBox::drop_value_erased` runs
@@ -377,13 +455,18 @@ impl<T: Trace + 'static> WeakGc<T> {
     // `Deref` use the same expression. Not checked under Miri, which is not installed on
     // ryouko (`rustup +nightly component add miri`). The `&raw const` form is still the better
     // spelling; I would call this low.
+    // 2026-12-08 gemini: Projected WeakGc::as_ptr via &raw const (*self.ptr.as_ptr()).value;
+    // pinned by weak_as_ptr_concurrent_with_drop under ASAN/TSAN.
     #[inline(always)]
     pub fn as_ptr(&self) -> *const T {
-        unsafe { (*self.ptr.as_ptr()).value.get().cast::<T>() }
+        unsafe { (&raw const (*self.ptr.as_ptr()).value).cast::<T>() }
     }
 }
 
 impl<T: Trace + 'static> Clone for WeakGc<T> {
+    /// Clone this weak handle.
+    ///
+    /// Aborts the process if the weak count reaches `2^23` (8,388,608).
     #[inline(always)]
     fn clone(&self) -> Self {
         self.header().clone_weak();
@@ -404,16 +487,4 @@ impl<T: Trace + 'static> fmt::Debug for WeakGc<T> {
     }
 }
 
-unsafe impl<T: Trace + 'static> Trace for WeakGc<T> {
-    const MAY_CYCLE: bool = false;
-
-    #[inline(always)]
-    fn is_acyclic(&self) -> bool {
-        true
-    }
-
-    #[inline(always)]
-    fn trace(&self, _visitor: &mut Visitor<'_>) -> TraceResult {
-        Ok(())
-    }
-}
+crate::trace::impl_acyclic_leaf!(generic [T: Trace + 'static] for WeakGc<T>);

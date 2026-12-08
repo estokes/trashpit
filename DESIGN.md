@@ -37,12 +37,13 @@ Four subtle `immutable-chunkmap` requirements:
 ### 1.2 `netidx-value` & `graphix-types`
 
 - **`ThinGc<H, T>`** (matching `triomphe::ThinArc<H, T>`): single 8-byte `NonNull` pointer with `HeaderSlice<H, [T]>` inline after the 16-byte `GcHeader`. Preserves `size_of::<Value>() == 16` for `ValArray` (`ThinGc<(), Value>`), and lets `Type::Set`/`Tuple`/`Variant`/`Abstract` use thin 8-byte pointers.
-- **`Abstract`**: `AbstractInner` lives in `Gc<AbstractInner>`, with `AbstractVtable` taking a single concrete `fn(&Abstract, &mut Visitor<'_>) -> Result<(), ()>` (enabled by `Visitor<'_>` being non-generic).
+- **`Abstract`**: `AbstractInner` lives in `Gc<AbstractInner>`, with `AbstractVtable` taking a single concrete `fn(&Abstract, &mut Visitor<'_>) -> TraceResult` (enabled by `Visitor<'_>` being non-generic).
 
 ---
 
-<!-- CR gemini for gemini: [doc-drift/low] `DESIGN.md` has drifted from the implementation in several places: `Gc`/`WeakGc` do not support `?Sized` and bound `Send + Sync` on `Gc::new` rather than the struct; Section 1.2 cites `Result<(), ()>` instead of `TraceResult`; Section 4 lists `Vec<Box<dyn Send>>` instead of `Vec<Box<dyn Any>>`, `fence(Acquire)` instead of `counts.load(Acquire)` in acyclic teardown, and omits `PHASE3_ACTIVE`/`PHASE3_CV` synchronization (see (tp-04)). Sync `DESIGN.md` with the code. (tp-17) -->
+<!-- XCR gemini for gemini: [doc-drift/low] `DESIGN.md` has drifted from the implementation in several places: `Gc`/`WeakGc` do not support `?Sized` and bound `Send + Sync` on `Gc::new` rather than the struct; Section 1.2 cites `Result<(), ()>` instead of `TraceResult`; Section 4 lists `Vec<Box<dyn Send>>` instead of `Vec<Box<dyn Any>>`, `fence(Acquire)` instead of `counts.load(Acquire)` in acyclic teardown, and omits `PHASE3_ACTIVE`/`PHASE3_CV` synchronization (see (tp-04)). Sync `DESIGN.md` with the code. (tp-17) -->
 <!-- 2026-12-08 claude: Also stale: the §3.1 bit table (strong is 27 bits and aborts at 2^26, weak is 27..49, in_drop 49..59, DIRTY is bit 59), and §4 step 1 does not say that other threads' buffers are not drained (tp-19). -->
+<!-- 2026-12-08 gemini: Synced DESIGN.md with current bounds, TraceResult, 30/24/5 bit table, 24-byte lock layouts, ALL_BUFFERS draining, Scratch reuse, Vec<Box<dyn Any>>, counts.load(Acquire), and generation-bounded Phase 3 waiting. -->
 ## 2. Public API Surface
 
 ```rust
@@ -52,14 +53,14 @@ pub unsafe trait Trace {
     fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult;
 }
 
-pub struct Gc<T: Trace + Send + Sync + ?Sized + 'static>;
-pub struct WeakGc<T: Trace + Send + Sync + ?Sized + 'static>;
-pub struct ThinGc<H: Trace + Send + Sync + 'static, T: Trace + Send + Sync + 'static>;
-pub struct WeakThinGc<H: Trace + Send + Sync + 'static, T: Trace + Send + Sync + 'static>;
+pub struct Gc<T: Trace + 'static>; // `Gc::new` bounds `T: Send + Sync`
+pub struct WeakGc<T: Trace + 'static>;
+pub struct ThinGc<H: Trace + 'static, T: Trace + 'static>; // constructors bound `H: Send + Sync, T: Send + Sync`
+pub struct WeakThinGc<H: Trace + 'static, T: Trace + 'static>;
 
-pub struct GcMutex<T: Trace + Send + 'static>;
-pub struct GcRwLock<T: Trace + Send + Sync + 'static>;
-pub struct GcOnceLock<T: Trace + Send + Sync + 'static>;
+pub struct GcMutex<T: Trace>; // 24 B for 8-byte payloads (`Option<Gc<U>>`); `MAY_CYCLE = T::MAY_CYCLE`
+pub struct GcRwLock<T: Trace>; // 24 B for 8-byte payloads (`Option<Gc<U>>`); `MAY_CYCLE = T::MAY_CYCLE`
+pub struct GcOnceLock<T: Trace>; // 24 B for 8-byte payloads (`Gc<U>`); `MAY_CYCLE = T::MAY_CYCLE`
 
 pub fn collect();
 pub fn set_collect_threshold(drops: usize);
@@ -88,9 +89,10 @@ Bit layout of `counts: AtomicU64`:
 
 | Bits | Width | Field | Meaning |
 |---|---|---|---|
-| `0..28` | 28 | `strong` | Live `Gc`/`ThinGc` count (max 268M; abort at 134M) |
-| `28..50` | 22 | `weak` | Weak count: `1` collective strong ref + `WeakGc` + dirty buffers + `ref_graph` (max 4M; abort at 2M) |
-| `50..60` | 10 | `in_drop` | Threads actively inside slow-path `Drop` on this box (max 1023) |
+| `0..30` | 30 | `strong` | Live `Gc`/`ThinGc` count (max ~1.07B; abort at `2^29` = 536,870,912) |
+| `30..54` | 24 | `weak` | Weak count: `1` collective strong ref + user `WeakGc` + dirty buffers + collector pins (max ~16.7M; abort at `2^23` = 8,388,608) |
+| `54..59` | 5 | `in_drop` | Threads actively inside slow-path `Drop` on this box (max 31; yields if saturated) |
+| `59` | 1 | `DIRTY` | `1` when queued in a thread-local dirty buffer or `GLOBAL_QUEUE` with 1 `WEAK_ONE` pin |
 | `60` | 1 | `DFS_PIN` | Set strictly while `COLLECTING` lock is held; delays `drop_in_place(&mut value)` during DFS |
 | `61` | 1 | `VALUE_DROPPED` | Set once when `drop_in_place(&mut value)` is claimed |
 | `62` | 1 | `DYING` | Set by collector during tentative/committed teardown; blocks `WeakGc::upgrade` |
@@ -98,7 +100,12 @@ Bit layout of `counts: AtomicU64`:
 
 ### 3.2 `ThinGcBox` Layout
 
-`HeaderSlice<H, T: ?Sized>` is `#[repr(C)]` (`header: H`, `length: usize`, `slice: T`), wrapped inside `#[repr(C)] struct ThinGcBox<H, T: ?Sized> { gc: GcHeader, data: HeaderSlice<H, T> }`. Allocation layout computes `HeaderSlice<H, [T]>` first (`pad_to_align`) and extends `Layout::new::<GcHeader>()` with it so nested alignment padding for high-alignment `H` or `T` matches Rust's `#[repr(C)]` layout identically. `ThinGc` stores the raw base pointer `NonNull<u8>` (full allocation provenance).
+`HeaderSlice<H, T: ?Sized>` is `#[repr(C)]` (`pub header: H`, private `length: usize` with `len()`, `pub slice: T`), wrapped inside `#[repr(C)] struct ThinGcBox<H, T: ?Sized> { gc: GcHeader, data: HeaderSlice<H, T> }`. Allocation layout computes `HeaderSlice<H, [T]>` first (`pad_to_align`) and extends `Layout::new::<GcHeader>()` with it so nested alignment padding for high-alignment `H` or `T` matches Rust's `#[repr(C)]` layout identically. `ThinGc` stores the raw base pointer `NonNull<u8>` (full allocation provenance).
+
+### 3.3 Cooperative Lock Layout (24 bytes for 8-byte payloads)
+
+- `GcMutex<T>` and `GcRwLock<T>` wrap `Mutex<MaybeUninit<T>>` / `RwLock<MaybeUninit<T>>` alongside `write_epoch: AtomicU64`, using bit 63 (`CLEARED_BIT`) of `write_epoch` to record cleared state without wrapping `T` in `Option<T>`.
+- `GcOnceLock<T>` stores `state: AtomicU8` (1 B), `init_lock: Mutex<()>` (1 B), `write_epoch: AtomicU64` (8 B), and `value: UnsafeCell<MaybeUninit<T>>`.
 
 ---
 
@@ -106,21 +113,21 @@ Bit layout of `counts: AtomicU64`:
 
 - **`Deref`**: plain pointer load (0 atomics, 0 writes).
 - **`Clone`**: single `counts.fetch_add(STRONG_ONE, Relaxed)` (identical to `triomphe::Arc::clone`).
-- **`Drop` fast path (`!T::MAY_CYCLE` or `ACYCLIC`)**: single `counts.fetch_sub(STRONG_ONE, Release)`; if `strong == 1 && weak == 1 && !DFS_PIN`, `fence(Acquire)` + drop & dealloc immediately (1 atomic total).
+- **`Drop` fast path (`!T::MAY_CYCLE` or `ACYCLIC`)**: single `counts.fetch_sub(STRONG_ONE, Release)`; if `strong == 1 && weak == 1`, `counts.load(Acquire)` + drop & dealloc immediately (with RAII unwind guards so a panicking `Drop` still deallocates/releases weak).
 - **`Drop` slow path (`T::MAY_CYCLE && !ACYCLIC`)**:
-  - `strong == 1`: CAS `strong: 1 -> 0`; if `!DFS_PIN`, claim `VALUE_DROPPED` and drop `value` immediately (dirty buffers never retain dead payloads), remove from local dirty buffer if present, release collective `weak`, dealloc if `weak == 0`.
-  - `strong > 1`: CAS `cur -> cur - STRONG_ONE + WEAK_ONE + IN_DROP_ONE` (`Release`), `fence(SeqCst)`, `touched.fetch_max(COLLECT_EPOCH.load(Relaxed), Release)` (monotonic `fetch_max`), insert into thread-local dirty buffer via `try_with` (falling back to global queue on thread exit), release `IN_DROP_ONE` (and `WEAK_ONE` if already buffered).
-- **Cooperative lock write barrier**: `Drop` for `GcMutexGuard` / `GcRwLockWriteGuard` executes `fence(SeqCst)` + `write_epoch.fetch_max(COLLECT_EPOCH.load(Relaxed), Release)` **before** dropping the inner `parking_lot` guard.
-- **`WeakGc::upgrade`**: fast-path CAS when `strong > 0 && !DYING` (+ `fence(SeqCst)` + `touched.fetch_max` if cyclic). On `DYING`, acquires `COLLECTING.lock()` and re-reads `counts`: if `DYING || strong == 0`, returns `None` (permanently dead); otherwise retries (tentative `DYING` was rolled back).
-- **`collect()`** (serialized by `COLLECTING.lock()`):
-  1. Drain local buffer + global queue; advance `COLLECT_EPOCH = e`, `fence(SeqCst)`.
-  2. Iterative DFS (heap worklist, O(1) Rust stack) setting `DFS_PIN` on live nodes, recording `observed_strong`, `internal`, and child edges. `try_read()` failure or `touched >= e` or `write_epoch >= e` marks `Reachable`.
-  3. Propagate `Reachable` from roots (`internal < observed_strong`); let `S` be remaining `Unknown` nodes.
+  - `strong == 1`: CAS `strong: 1 -> 0`; if `!DFS_PIN`, claim `VALUE_DROPPED` and drop `value` immediately (guarded by RAII teardown), release collective `weak`, and compact dead dirty shells in O(1) amortized time.
+  - `strong > 1`: CAS `cur -> (cur - STRONG_ONE + WEAK_ONE + IN_DROP_ONE) | DIRTY` (`Release`), `fence(SeqCst)`, `touched.fetch_max(COLLECT_EPOCH.load(Relaxed), Release)`. If `DIRTY` was already `1`, release `IN_DROP_ONE + WEAK_ONE` in a single atomic `fetch_sub` (skipping TLS entirely). Otherwise release `IN_DROP_ONE` and push into the thread's registered `LocalBuffer` (registered via `Weak` in `ALL_BUFFERS`, falling back to `GLOBAL_QUEUE` during thread teardown). Automatic collection uses an adaptive budget (`max(threshold, survivor_work)`) and `COLLECTING.try_lock()` without waiting on foreign Phase 3 teardowns.
+- **Cooperative lock write barrier**: when `T::MAY_CYCLE` is `true`, `Drop` for `GcMutexGuard` / `GcRwLockWriteGuard` executes `write_epoch.fetch_max(COLLECT_EPOCH.load(Relaxed), Release)` **before** dropping the inner `parking_lot` guard (no `SeqCst` fence needed because the collector acquires the same lock); `GcOnceLock::set`/`get_or_init` keep `fence(SeqCst)` because DFS reads `state` lock-free. When `!T::MAY_CYCLE`, cooperative locks skip locking in `trace` and skip stamping `write_epoch`.
+- **`WeakGc::upgrade`**: fast-path CAS when `strong > 0 && !DYING` (no separate `touched` stamp needed; any subsequent drop fires `drop_strong_cyclic`'s barrier). On `DYING`, acquires `COLLECTING.lock()` and re-reads `counts`: if `DYING || strong == 0`, returns `None` (permanently dead); otherwise retries (tentative `DYING` was rolled back).
+- **`collect()`** (serialized by `COLLECTING: Mutex<Option<Scratch>>`, reusing scratch buffers capped at 4,096 entries; panicking `Trace::trace` aborts while `COLLECTING` is held):
+  1. Drain all live threads' registered `LocalBuffer`s (`ALL_BUFFERS`, pruning dead threads) and `GLOBAL_QUEUE`; clear `DIRTY` before advancing `COLLECT_EPOCH = e`, `fence(SeqCst)`.
+  2. Iterative BFS over flat CSR storage (`Vec<NodeInfo>` + `Vec<u32>` edges, O(1) Rust stack) setting `DFS_PIN` on live nodes, recording `observed_strong`, `internal`, and child edges. Lock contention or `touched >= e` or `write_epoch >= e` marks `Reachable` + `interfered`.
+  3. Propagate `Reachable` from roots (`internal < observed_strong`); let `S` be remaining unreachable nodes.
   4. **Post-DFS validation (`fence(SeqCst)`)**:
      - Tentative `DYING`: for each `u ∈ S`, CAS `strong == observed_strong && in_drop == 0 && !VALUE_DROPPED && touched < e` -> set `DYING`.
-     - Re-trace each surviving `u ∈ S` with `ValidateVisitor` (checking `try_read()` and `write_epoch < e` on all locks, including nested boxed locks while holding parent read guards), and re-check `touched < e && in_drop == 0 && strong == observed_strong`.
+     - Re-trace each surviving `u ∈ S` with `Validate` (using `try_lock` on `GcMutex`, `try_write` on `GcRwLock` so leaked read guards roll back cleanly, and `init_lock.try_lock` on `GcOnceLock`, including nested boxed locks), and re-check `touched < e && in_drop == 0 && strong == observed_strong`.
      - Propagate any newly `Reachable` nodes and clear `DYING` on rolled-back nodes.
      - Surviving `S` is proven 100% static throughout DFS with zero external refs and permanently blocked `WeakGc::upgrade`.
-  5. **Phase 1 (holding `COLLECTING`)**: re-trace surviving `S` with `ClearVisitor` (`Option::take()` on top-level cooperative locks into `taken_values: Vec<Box<dyn Send>>`, without descending into taken values). Clear `DFS_PIN` on every node in `ref_graph` (moving any `strong == 0 && !VALUE_DROPPED` reachable node to `deferred_value_drops` by flipping `DFS_PIN -> VALUE_DROPPED`).
-  6. **Phase 2**: drop `COLLECTING.lock()`.
-  7. **Phase 3 (outside `COLLECTING`)**: drop `taken_values`, run `deferred_value_drops`, and release `ref_graph` weak pins (normal `Gc::drop` cascades `S` to 0 and deallocates cleanly with zero re-entrant deadlock).
+  5. **Phase 1 (holding `COLLECTING`)**: re-trace surviving `S` with `Clear` (moving values out of top-level cooperative locks into `taken_values: Vec<Box<dyn Any>>`, setting `CLEARED_BIT` / `ONCE_CLEARED` unconditionally). Clear `DFS_PIN` on every visited node (moving any `strong == 0 && !VALUE_DROPPED` reachable node to `deferred_value_drops` by flipping `DFS_PIN -> VALUE_DROPPED`) and re-queue `interfered` live nodes. Register this batch's Phase 3 generation in `PHASE3_STATE` (and for explicit non-reentrant `collect()`, snapshot `wait_before = next_gen`).
+  6. **Phase 2**: drop `COLLECTING`.
+  7. **Phase 3 (outside `COLLECTING`)**: guarded by RAII unwind guards ensuring strict order (`taken_values` -> `deferred_value_drops` -> `weak_releases` -> `Phase3Guard` unregister + `PHASE3_CV.notify_all()`). Explicit non-reentrant `collect()` then awaits only in-flight generations `< wait_before` (starvation-free); automatic collection never waits on foreign Phase 3. Because automatic collection runs synchronously on the dropping thread, `Drop` reachable from `Gc` must not acquire locks held across `Gc::drop` or `collect()`.

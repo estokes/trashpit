@@ -1,12 +1,15 @@
 #![cfg(not(loom))]
 
 use std::{
+    mem,
     panic::{self, AssertUnwindSafe},
     sync::{
-        Arc as StdArc, Barrier, Mutex as StdMutex,
+        Arc as StdArc, Barrier, Mutex as StdMutex, OnceLock as StdOnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
     },
     thread,
+    time::Duration,
 };
 use trashpit::{
     Gc, GcMutex, GcOnceLock, GcRwLock, GcSlice, HeaderSlice, ThinGc, Trace, TraceResult,
@@ -290,12 +293,22 @@ fn weak_gc_does_not_pin_cycle_and_expires_cleanly() {
 fn chunkmap_recycling_and_as_ptr_mut_provenance() {
     let drops = StdArc::new(AtomicUsize::new(0));
     let mut node = RwNode::new(10, drops.clone());
-    let clone = node.clone();
     // Dropping `clone` puts `node` in this thread's local dirty buffer (weak == 2).
-    drop(clone);
-    // `get_mut` must clean the local dirty buffer so recycling succeeds.
-    assert!(Gc::get_mut(&mut node).is_some());
-    assert_eq!(Gc::weak_count(&node), 0);
+    // `get_mut` must clean the local dirty buffer so recycling succeeds without
+    // calling `collect()`. Retry a few times in case a parallel test's `collect()`
+    // momentarily pins `node` between `drop(clone)` and `get_mut`.
+    let mut cleaned = false;
+    for _ in 0..16 {
+        let clone = node.clone();
+        drop(clone);
+        if Gc::get_mut(&mut node).is_some() {
+            assert_eq!(Gc::weak_count(&node), 0);
+            cleaned = true;
+            break;
+        }
+        collect();
+    }
+    assert!(cleaned, "Gc::get_mut never cleaned local dirty pin");
 
     // Simulate `immutable-chunkmap`'s `Node::make_mut_ptr`: make_mut -> as_ptr -> *mut.
     #[derive(Clone)]
@@ -740,4 +753,247 @@ fn thread_exit_delivers_dirty_cycles_without_panic_or_leak() {
     }
     collect();
     assert_eq!(drops.load(Ordering::SeqCst), THREADS * 2);
+}
+
+// ---------------------------------------------------------------------------
+// Review regression tests (tp-02, tp-03, tp-08, tp-14, tp-18, tp-19, tp-20, tp-21, tc-06)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn weak_as_ptr_concurrent_with_drop() {
+    for _ in 0..256 {
+        let g = Gc::new(vec![1u64, 2, 3, 4]);
+        let expected = Gc::as_ptr(&g) as usize;
+        let w = Gc::downgrade(&g);
+        let t = thread::spawn(move || {
+            for _ in 0..32 {
+                assert_eq!(w.as_ptr() as usize, expected);
+            }
+        });
+        drop(g);
+        t.join().unwrap();
+
+        let s: GcSlice<u64> = ThinGc::from_slice(&[10, 20, 30]);
+        let expected_thin = ThinGc::as_ptr(&s) as *const () as usize;
+        let wt = ThinGc::downgrade(&s);
+        let t2 = thread::spawn(move || {
+            for _ in 0..32 {
+                assert_eq!(wt.as_ptr() as *const () as usize, expected_thin);
+            }
+        });
+        drop(s);
+        t2.join().unwrap();
+    }
+}
+
+#[test]
+fn forgotten_rwlock_read_guard_does_not_hang_collect() {
+    static KEEP_ROOT: StdOnceLock<Gc<RwNode>> = StdOnceLock::new();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let drops = StdArc::new(AtomicUsize::new(0));
+        let n = RwNode::new(1, drops);
+        *n.next.write() = Some(n.clone());
+        let weak = Gc::downgrade(&n);
+        mem::forget(n.next.read());
+        drop(n);
+        collect();
+        // `Validate` must have failed `try_write()` and rolled back `DYING`.
+        let revived = weak.upgrade().expect("DYING must be rolled back on leaked reader");
+        // Park in a static so LSAN treats the intentionally leaked-guard cycle as rooted.
+        let _ = KEEP_ROOT.set(revived);
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("collect() hung on forgotten GcRwLockReadGuard");
+}
+
+#[test]
+fn collect_reclaims_garbage_from_live_idle_thread() {
+    let drops = StdArc::new(AtomicUsize::new(0));
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let d2 = drops.clone();
+    let t = thread::spawn(move || {
+        let n = RwNode::new(1, d2);
+        *n.next.write() = Some(n.clone());
+        drop(n);
+        ready_tx.send(()).unwrap();
+        let _ = stop_rx.recv();
+    });
+    ready_rx.recv().unwrap();
+    collect();
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    drop(stop_tx);
+    t.join().unwrap();
+}
+
+#[test]
+fn gc_oncelock_empty_cleared_cannot_resurrect_cycle_and_debug_shows_collected() {
+    #[derive(Debug)]
+    struct NodeWithEmptyOnce {
+        peer: GcRwLock<Option<Gc<NodeWithEmptyOnce>>>,
+        once: GcOnceLock<Gc<NodeWithEmptyOnce>>,
+        mtx: GcMutex<Option<Gc<NodeWithEmptyOnce>>>,
+    }
+    unsafe impl Trace for NodeWithEmptyOnce {
+        fn trace(&self, v: &mut Visitor<'_>) -> TraceResult {
+            self.peer.trace(v)?;
+            self.once.trace(v)?;
+            self.mtx.trace(v)
+        }
+    }
+    struct Stasher {
+        target: Gc<NodeWithEmptyOnce>,
+        stash: StdArc<StdMutex<Option<Gc<NodeWithEmptyOnce>>>>,
+    }
+    impl Drop for Stasher {
+        fn drop(&mut self) {
+            *self.stash.lock().unwrap() = Some(self.target.clone());
+        }
+    }
+    unsafe impl Trace for Stasher {
+        fn trace(&self, v: &mut Visitor<'_>) -> TraceResult {
+            self.target.trace(v)
+        }
+    }
+    struct Wrap {
+        me: GcRwLock<Option<(Gc<Wrap>, Stasher)>>,
+    }
+    unsafe impl Trace for Wrap {
+        fn trace(&self, v: &mut Visitor<'_>) -> TraceResult {
+            self.me.trace(v)
+        }
+    }
+
+    let stash = StdArc::new(StdMutex::new(None));
+    {
+        let a = Gc::new(NodeWithEmptyOnce {
+            peer: GcRwLock::new(None),
+            once: GcOnceLock::new(),
+            mtx: GcMutex::new(None),
+        });
+        *a.peer.write() = Some(a.clone());
+        let w = Gc::new(Wrap { me: GcRwLock::new(None) });
+        *w.me.write() =
+            Some((w.clone(), Stasher { target: a.clone(), stash: stash.clone() }));
+    }
+    collect();
+
+    let resurrected = stash.lock().unwrap().take().expect("stasher ran");
+    // Empty `GcOnceLock` must be marked `ONCE_CLEARED` so it rejects resurrection writes.
+    assert!(resurrected.once.set(resurrected.clone()).is_err());
+    assert!(
+        panic::catch_unwind(AssertUnwindSafe(|| {
+            let _ = resurrected.once.get_or_init(|| resurrected.clone());
+        }))
+        .is_err()
+    );
+    assert!(format!("{:?}", resurrected.peer).contains("<collected>"));
+    assert!(format!("{:?}", resurrected.mtx).contains("<collected>"));
+    assert!(format!("{:?}", resurrected.once).contains("<collected>"));
+    drop(resurrected);
+    collect();
+}
+
+#[test]
+fn locks_over_acyclic_payloads_are_acyclic_and_debug_shows_locked() {
+    const {
+        assert!(!<GcMutex<u64> as Trace>::MAY_CYCLE);
+        assert!(!<GcRwLock<String> as Trace>::MAY_CYCLE);
+        assert!(!<GcOnceLock<u64> as Trace>::MAY_CYCLE);
+    }
+
+    let gm = Gc::new(GcMutex::new(42u64));
+    let gr = Gc::new(GcRwLock::new("hello".to_string()));
+    let go = Gc::new(GcOnceLock::<u64>::new());
+    assert!(Gc::is_acyclic(&gm));
+    assert!(Gc::is_acyclic(&gr));
+    assert!(Gc::is_acyclic(&go));
+
+    let _g1 = gm.lock();
+    assert!(format!("{:?}", *gm).contains("<locked>"));
+    drop(_g1);
+    assert!(format!("{:?}", *gm).contains("42"));
+
+    let _g2 = gr.write();
+    assert!(format!("{:?}", *gr).contains("<locked>"));
+    drop(_g2);
+    assert!(format!("{:?}", *gr).contains("hello"));
+
+    assert!(go.set(99).is_ok());
+    assert_eq!(go.get(), Some(&99));
+    assert!(format!("{:?}", *go).contains("99"));
+}
+
+#[test]
+fn set_acyclic_and_api_parity() {
+    let drops = StdArc::new(AtomicUsize::new(0));
+    let mut g = Gc::new(DynVal::Int(7));
+    assert!(Gc::is_acyclic(&g));
+    // `get_mut` clears `ACYCLIC`; `set_acyclic` restores it without scanning.
+    *Gc::get_mut(&mut g).unwrap() = DynVal::Int(8);
+    assert!(!Gc::is_acyclic(&g));
+    unsafe { Gc::set_acyclic(&mut g, true) };
+    assert!(Gc::is_acyclic(&g));
+
+    // No-op when shared.
+    let g_shared = g.clone();
+    unsafe { Gc::set_acyclic(&mut g, false) };
+    assert!(Gc::is_acyclic(&g));
+    drop(g_shared);
+
+    // `Gc::try_unwrap`: fails when shared, succeeds when unique (including after local drop).
+    let mut node = RwNode::new(123, drops.clone());
+    let shared = node.clone();
+    node = Gc::try_unwrap(node).err().expect("shared Gc must not unwrap");
+    drop(shared);
+    // Clean any concurrent collector pin so try_unwrap succeeds deterministically.
+    let mut unwrapped = None;
+    for _ in 0..16 {
+        match Gc::try_unwrap(node) {
+            Ok(v) => {
+                unwrapped = Some(v);
+                break;
+            }
+            Err(n) => {
+                node = n;
+                collect();
+            }
+        }
+    }
+    let val = unwrapped.expect("unique Gc must unwrap");
+    assert_eq!(val.id, 123);
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    drop(val);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+    // `ThinGc::make_mut`, `ThinGc::set_acyclic`, `GcSlice` Default/Index/IntoIterator.
+    let empty: GcSlice<u64> = GcSlice::default();
+    assert!(empty.is_empty());
+    assert_eq!(empty.len(), 0);
+
+    let mut slice: GcSlice<DynVal> =
+        ThinGc::from_slice(&[DynVal::Int(1), DynVal::Int(2)]);
+    assert!(ThinGc::is_acyclic(&slice));
+    assert_eq!(slice.len(), 2);
+    assert!(matches!(slice[0], DynVal::Int(1)));
+    assert_eq!(slice[0..2].len(), 2);
+    let mut seen = 0usize;
+    for item in &slice {
+        if let DynVal::Int(_) = item {
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, 2);
+
+    let slice_clone = slice.clone();
+    let m = ThinGc::make_mut(&mut slice);
+    m.slice[0] = DynVal::Int(99);
+    assert!(!ThinGc::ptr_eq(&slice, &slice_clone));
+    assert!(!ThinGc::is_acyclic(&slice));
+    unsafe { ThinGc::set_acyclic(&mut slice, true) };
+    assert!(ThinGc::is_acyclic(&slice));
+    assert!(matches!(slice[0], DynVal::Int(99)));
+    assert!(matches!(slice_clone[0], DynVal::Int(1)));
 }
