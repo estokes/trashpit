@@ -1321,6 +1321,10 @@ mod test_hooks {
     /// once subsequent passes are small.
     #[cfg(not(loom))]
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "checks buffer capacities at the default threshold, not memory safety"
+    )]
     fn scratch_buffers_reuse_capacity_at_default_threshold_and_shrink_after_spike() {
         let _serial = serialize_hook_tests();
         set_collect_threshold(DEFAULT_COLLECT_THRESHOLD);

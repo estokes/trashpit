@@ -68,6 +68,10 @@ fn make_self_cycles(n: usize) {
 /// (tc-11) Steady-state automatic collections at the default threshold must
 /// perform zero large (>= 16 KiB) collector-buffer allocations.
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "checks allocation counts at the default threshold, not memory safety"
+)]
 fn steady_state_auto_collect_does_zero_large_allocations() {
     // Warm up two default-threshold automatic collections (8,192 drops each).
     make_self_cycles(8_192 * 2);

@@ -614,7 +614,7 @@ fn thin_gc_cycles_and_weak_collect() {
 #[test]
 fn deep_cyclic_ring_100k_collects_without_stack_overflow() {
     let drops = StdArc::new(AtomicUsize::new(0));
-    const N: usize = 100_000;
+    const N: usize = if cfg!(miri) { 2_000 } else { 100_000 };
     {
         let first = RwNode::new(0, drops.clone());
         let mut prev = first.clone();
@@ -635,6 +635,7 @@ fn deep_cyclic_ring_100k_collects_without_stack_overflow() {
 
 #[test]
 fn multithreaded_cycles_mutations_weak_and_auto_collect() {
+    const ITERS: usize = if cfg!(miri) { 24 } else { 400 };
     set_collect_threshold(128);
     let drops = StdArc::new(AtomicUsize::new(0));
     let created = StdArc::new(AtomicUsize::new(0));
@@ -658,7 +659,7 @@ fn multithreaded_cycles_mutations_weak_and_auto_collect() {
         let barrier = barrier.clone();
         handles.push(thread::spawn(move || {
             barrier.wait();
-            for iter in 0..400 {
+            for iter in 0..ITERS {
                 // Build a local 3-cycle + WeakGc + temporary link to shared anchors.
                 let n0 = RwNode::new(tid * 1000 + iter, drops.clone());
                 let n1 = RwNode::new(tid * 1000 + iter, drops.clone());

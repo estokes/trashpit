@@ -153,8 +153,19 @@ impl<H: Trace + 'static, T: Trace + 'static> ThinVTable<H, T> {
     }
 
     unsafe fn drop_value_erased(ptr: NonNull<GcHeader>) {
-        let base = ptr.cast::<u8>();
-        unsafe { ptr::drop_in_place(data_ptr_mut::<H, T>(base)) };
+        struct DropSlice<T>(*mut [T]);
+
+        impl<T> Drop for DropSlice<T> {
+            fn drop(&mut self) {
+                unsafe { ptr::drop_in_place(self.0) };
+            }
+        }
+
+        // `length` must never be borrowed mutably: `WeakThinGc::as_ptr` may read
+        // it from another thread while the value is being dropped.
+        let data = unsafe { data_ptr_mut::<H, T>(ptr.cast::<u8>()) };
+        let _slice = DropSlice(unsafe { &raw mut (*data).slice });
+        unsafe { ptr::drop_in_place(&raw mut (*data).header) };
     }
 
     unsafe fn dealloc_box_erased(ptr: NonNull<GcHeader>) {
