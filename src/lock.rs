@@ -114,6 +114,17 @@ macro_rules! impl_lock_trace {
 // ---------------------------------------------------------------------------
 
 /// A cycle-collector-aware mutual exclusion lock.
+///
+/// Use `GcMutex` instead of `std::sync::Mutex` or `parking_lot::Mutex` inside
+/// types stored in [`Gc`](crate::Gc) or [`ThinGc`](crate::ThinGc) whenever the
+/// guarded value can hold cycle-collected references. Writes stamp an internal
+/// epoch barrier so concurrent cycle collection never clears a live lock.
+///
+/// When the collector reclaims an unreachable cycle, it marks the cycle's
+/// cooperative locks cleared and moves their values out to break the cycle.
+/// Normal reachable code can never observe a cleared lock; only a custom `Drop`
+/// running while a cycle tears down can, in which case [`lock`](Self::lock)
+/// panics and [`lock_alive`](Self::lock_alive) returns `None`.
 pub struct GcMutex<T: Trace> {
     inner: Mutex<MaybeUninit<T>>,
     write_epoch: AtomicU64,
@@ -133,6 +144,7 @@ pub struct GcMutexGuard<'a, T: Trace> {
 }
 
 impl<T: Trace> GcMutex<T> {
+    /// Create a new unlocked `GcMutex` containing `value`.
     #[inline]
     pub fn new(value: T) -> Self {
         Self {
@@ -141,14 +153,20 @@ impl<T: Trace> GcMutex<T> {
         }
     }
 
-    /// Lock the mutex, panicking only if this lock was already cleared during
-    /// collection of an unreachable cycle (possible only from a custom `Drop`).
+    /// Acquire the mutex, blocking until it is available.
+    ///
+    /// # Panics
+    /// Panics if this lock was already cleared during collection of an
+    /// unreachable cycle (observable only from a custom `Drop`). Use
+    /// [`lock_alive`](Self::lock_alive) inside `Drop` if the lock may belong to
+    /// a cycle being torn down.
     #[inline]
     pub fn lock(&self) -> GcMutexGuard<'_, T> {
         self.lock_alive().expect(COLLECTED_MSG)
     }
 
-    /// Lock the mutex, returning `None` if it was cleared during cycle collection.
+    /// Acquire the mutex, returning `None` if it was cleared during cycle
+    /// collection.
     #[inline]
     pub fn lock_alive(&self) -> Option<GcMutexGuard<'_, T>> {
         let guard = self.inner.lock();
@@ -158,7 +176,10 @@ impl<T: Trace> GcMutex<T> {
         Some(GcMutexGuard { epoch: &self.write_epoch, guard })
     }
 
-    /// Attempt to lock without blocking. Returns `None` if contended or cleared.
+    /// Attempt to acquire the mutex without blocking.
+    ///
+    /// Returns `None` if the mutex is currently locked or has been cleared
+    /// during cycle collection.
     #[inline]
     pub fn try_lock(&self) -> Option<GcMutexGuard<'_, T>> {
         let guard = self.inner.try_lock()?;
@@ -168,6 +189,11 @@ impl<T: Trace> GcMutex<T> {
         Some(GcMutexGuard { epoch: &self.write_epoch, guard })
     }
 
+    /// Return a mutable reference to the inner value without locking, since
+    /// `&mut self` guarantees exclusive access.
+    ///
+    /// # Panics
+    /// Panics if this lock was already cleared during cycle collection.
     #[inline]
     pub fn get_mut(&mut self) -> &mut T {
         assert!(
@@ -177,6 +203,10 @@ impl<T: Trace> GcMutex<T> {
         unsafe { self.inner.get_mut().assume_init_mut() }
     }
 
+    /// Consume the mutex and return the contained value.
+    ///
+    /// # Panics
+    /// Panics if this lock was already cleared during cycle collection.
     #[inline]
     pub fn into_inner(mut self) -> T {
         assert!(
@@ -245,6 +275,14 @@ impl_lock_trace!(GcMutex, try_lock, try_lock);
 // ---------------------------------------------------------------------------
 
 /// A cycle-collector-aware reader-writer lock.
+///
+/// Allows multiple concurrent readers or a single writer while coordinating
+/// with the cycle collector via an epoch barrier on writes. As with
+/// [`GcMutex`], locks belonging to an unreachable cycle are cleared during
+/// cycle collection; [`read`](Self::read) and [`write`](Self::write) panic only
+/// if called from a custom `Drop` on an already-cleared lock, whereas
+/// [`read_alive`](Self::read_alive) and [`write_alive`](Self::write_alive)
+/// return `None`.
 pub struct GcRwLock<T: Trace> {
     inner: RwLock<MaybeUninit<T>>,
     write_epoch: AtomicU64,
@@ -269,6 +307,7 @@ pub struct GcRwLockWriteGuard<'a, T: Trace> {
 }
 
 impl<T: Trace> GcRwLock<T> {
+    /// Create a new unlocked `GcRwLock` containing `value`.
     #[inline]
     pub fn new(value: T) -> Self {
         Self {
@@ -277,11 +316,18 @@ impl<T: Trace> GcRwLock<T> {
         }
     }
 
+    /// Acquire shared read access, blocking until no writer holds the lock.
+    ///
+    /// # Panics
+    /// Panics if this lock was already cleared during cycle collection
+    /// (observable only from a custom `Drop`).
     #[inline]
     pub fn read(&self) -> GcRwLockReadGuard<'_, T> {
         self.read_alive().expect(COLLECTED_MSG)
     }
 
+    /// Acquire shared read access, returning `None` if this lock was cleared
+    /// during cycle collection.
     #[inline]
     pub fn read_alive(&self) -> Option<GcRwLockReadGuard<'_, T>> {
         let guard = self.inner.read();
@@ -291,6 +337,10 @@ impl<T: Trace> GcRwLock<T> {
         Some(GcRwLockReadGuard { guard })
     }
 
+    /// Attempt to acquire shared read access without blocking.
+    ///
+    /// Returns `None` if a writer holds the lock or if it was cleared during
+    /// cycle collection.
     #[inline]
     pub fn try_read(&self) -> Option<GcRwLockReadGuard<'_, T>> {
         let guard = self.inner.try_read()?;
@@ -300,11 +350,19 @@ impl<T: Trace> GcRwLock<T> {
         Some(GcRwLockReadGuard { guard })
     }
 
+    /// Acquire exclusive write access, blocking until all readers and writers
+    /// release the lock.
+    ///
+    /// # Panics
+    /// Panics if this lock was already cleared during cycle collection
+    /// (observable only from a custom `Drop`).
     #[inline]
     pub fn write(&self) -> GcRwLockWriteGuard<'_, T> {
         self.write_alive().expect(COLLECTED_MSG)
     }
 
+    /// Acquire exclusive write access, returning `None` if this lock was
+    /// cleared during cycle collection.
     #[inline]
     pub fn write_alive(&self) -> Option<GcRwLockWriteGuard<'_, T>> {
         let guard = self.inner.write();
@@ -314,6 +372,10 @@ impl<T: Trace> GcRwLock<T> {
         Some(GcRwLockWriteGuard { epoch: &self.write_epoch, guard })
     }
 
+    /// Attempt to acquire exclusive write access without blocking.
+    ///
+    /// Returns `None` if the lock is currently held or was cleared during cycle
+    /// collection.
     #[inline]
     pub fn try_write(&self) -> Option<GcRwLockWriteGuard<'_, T>> {
         let guard = self.inner.try_write()?;
@@ -323,6 +385,11 @@ impl<T: Trace> GcRwLock<T> {
         Some(GcRwLockWriteGuard { epoch: &self.write_epoch, guard })
     }
 
+    /// Return a mutable reference to the inner value without locking, since
+    /// `&mut self` guarantees exclusive access.
+    ///
+    /// # Panics
+    /// Panics if this lock was already cleared during cycle collection.
     #[inline]
     pub fn get_mut(&mut self) -> &mut T {
         assert!(
@@ -332,6 +399,10 @@ impl<T: Trace> GcRwLock<T> {
         unsafe { self.inner.get_mut().assume_init_mut() }
     }
 
+    /// Consume the lock and return the contained value.
+    ///
+    /// # Panics
+    /// Panics if this lock was already cleared during cycle collection.
     #[inline]
     pub fn into_inner(mut self) -> T {
         assert!(
@@ -437,6 +508,7 @@ const _: () = {
 };
 
 impl<T: Trace> GcOnceLock<T> {
+    /// Create a new empty `GcOnceLock`.
     #[inline]
     pub fn new() -> Self {
         Self {
@@ -446,6 +518,10 @@ impl<T: Trace> GcOnceLock<T> {
         }
     }
 
+    /// Return a reference to the initialized value, or `None` if empty or
+    /// cleared during cycle collection.
+    ///
+    /// Lock-free (a single `Acquire` load).
     #[inline]
     pub fn get(&self) -> Option<&T> {
         if self.state.load(Ordering::Acquire) == ONCE_SET {
@@ -457,6 +533,11 @@ impl<T: Trace> GcOnceLock<T> {
         }
     }
 
+    /// Initialize the cell with `value`.
+    ///
+    /// # Errors
+    /// Returns `Err(value)` if the cell was already initialized or cleared
+    /// during cycle collection.
     pub fn set(&self, value: T) -> Result<(), T> {
         if self.state.load(Ordering::Acquire) != ONCE_EMPTY {
             return Err(value);
@@ -471,6 +552,14 @@ impl<T: Trace> GcOnceLock<T> {
         Ok(())
     }
 
+    /// Return a reference to the contained value, initializing it with `f` if
+    /// the cell is currently empty.
+    ///
+    /// If `f` panics, the cell remains empty so a later call can retry.
+    ///
+    /// # Panics
+    /// Panics if `f` panics or if this cell was already cleared during cycle
+    /// collection (observable only from a custom `Drop`).
     pub fn get_or_init<F: FnOnce() -> T>(&self, f: F) -> &T {
         struct ResetOnPanic<'a>(&'a AtomicU8, bool);
         impl Drop for ResetOnPanic<'_> {
@@ -495,6 +584,8 @@ impl<T: Trace> GcOnceLock<T> {
         self.get().expect(COLLECTED_MSG)
     }
 
+    /// Return a mutable reference to the initialized value, or `None` if empty
+    /// or cleared during cycle collection.
     pub fn get_mut(&mut self) -> Option<&mut T> {
         if self.state.load(Ordering::Acquire) == ONCE_SET {
             Some(unsafe { (*self.value.get()).assume_init_mut() })
@@ -503,6 +594,8 @@ impl<T: Trace> GcOnceLock<T> {
         }
     }
 
+    /// Consume the cell and return the initialized value, or `None` if empty or
+    /// cleared during cycle collection.
     pub fn into_inner(self) -> Option<T> {
         if self.state.load(Ordering::Acquire) == ONCE_SET {
             self.state.store(ONCE_CLEARED, Ordering::Release);

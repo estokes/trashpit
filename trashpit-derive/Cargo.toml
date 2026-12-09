@@ -1,9 +1,16 @@
 [package]
 name = "trashpit-derive"
 version = "0.1.0"
+authors = ["Eric Stokes <eestokes@pm.me>"]
 edition = "2024"
+rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 description = "Derive macro for trashpit::Trace"
+readme = "../README.md"
+repository = "https://github.com/estokes/trashpit"
+documentation = "https://docs.rs/trashpit-derive"
+keywords = ["gc", "cycle-collector", "derive", "memory-management"]
+categories = ["memory-management", "concurrency", "development-tools::procedural-macro-helpers"]
 
 [lib]
 proc-macro = true

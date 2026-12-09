@@ -327,15 +327,17 @@ pub(crate) fn current_epoch() -> u64 {
 
 /// Set the base slow-path drop threshold that triggers automatic collection.
 ///
-/// Automatic collection adapts upward proportionally to surviving traced work so
-/// amortized collector cost stays O(1) per drop; pass `usize::MAX` to disable
-/// automatic collection (only explicit [`collect`] runs).
+/// The default threshold is `8_192` cyclic drops. Automatic collection adapts
+/// upward proportionally to surviving traced work so amortized collector cost
+/// stays O(1) per drop; pass `usize::MAX` to disable automatic collection so
+/// that only explicit [`collect`] calls run.
 ///
-/// Because automatic collection runs synchronously inside `Gc::drop` /
-/// `ThinGc::drop` on the dropping thread, `Drop` implementations reachable from
-/// a `Gc` must not acquire locks that may be held across a `Gc` drop. Callers
-/// that cannot guarantee that should drop `Gc` handles outside those locks or
-/// disable automatic collection with `set_collect_threshold(usize::MAX)`.
+/// Because automatic collection runs synchronously inside [`Gc::drop`](crate::Gc)
+/// and [`ThinGc::drop`](crate::ThinGc) on the dropping thread, `Drop`
+/// implementations reachable from a `Gc` must not acquire locks that may be
+/// held across a `Gc` drop. Callers that cannot guarantee that should drop
+/// `Gc` handles outside those locks or disable automatic collection with
+/// `set_collect_threshold(usize::MAX)`.
 pub fn set_collect_threshold(drops: usize) {
     COLLECT_THRESHOLD.store(drops, Ordering::Relaxed);
     #[cfg(not(loom))]
@@ -524,6 +526,9 @@ enum VisitorState<'a> {
 }
 
 /// Opaque visitor handed to [`Trace::trace`](crate::Trace::trace).
+///
+/// Implementations of [`Trace`](crate::Trace) should only forward `visitor` to
+/// their child fields' `trace` methods.
 pub struct Visitor<'a>(VisitorState<'a>);
 
 impl Visitor<'_> {

@@ -1,0 +1,129 @@
+# trashpit
+
+Thread-safe, cycle-collecting reference-counted pointers with cooperative
+interior mutability.
+
+`trashpit` gives you `Arc`-like shared pointers (`Gc<T>`, `ThinGc<H, T>`,
+`GcSlice<T>`) and weak pointers (`WeakGc<T>`, `WeakThinGc<H, T>`) paired with
+collector-aware locks (`GcMutex<T>`, `GcRwLock<T>`, `GcOnceLock<T>`). Acyclic
+values drop immediately at `Arc` speed; reference cycles that become
+unreachable are reclaimed concurrently without stop-the-world pauses.
+
+[API documentation on docs.rs](https://docs.rs/trashpit) · [Design document](DESIGN.md)
+
+## Highlights
+
+- **8-byte pointers with niche optimization**: `Gc<T>`, `WeakGc<T>`,
+  `ThinGc<H, T>`, `WeakThinGc<H, T>`, and their `Option<_>` wrappers are all
+  one pointer wide.
+- **Static and dynamic acyclicity fast paths**:
+  - Types that cannot reach a cooperative lock (`Trace::MAY_CYCLE == false`)
+    compile down to plain reference counting with zero collector traffic.
+  - Cycle-capable types (for example, a dynamic `Value` enum or a persistent
+    collection) maintain a dynamic `ACYCLIC` bit in the allocation header so
+    acyclic instances still take the lock-free fast path.
+  - `Gc::get_mut_acyclic` and `Gc::make_mut_acyclic` support zero-header-write
+    copy-on-write mutation when the caller tracks acyclicity incrementally.
+- **Single-allocation header + slice (`ThinGc<H, T>` / `GcSlice<T>`)**: stores
+  the GC header, user header, slice length, and elements inline in one
+  allocation behind an 8-byte pointer.
+- **Concurrent, iterative cycle collection**: no stop-the-world pauses and no
+  recursion across `Gc` edges (deep cyclic graphs collect without overflowing
+  the stack). Collection runs automatically on an adaptive drop threshold
+  (`set_collect_threshold`) or on demand via `collect`.
+- **Enforced `Trace` discipline**: `#[derive(Trace)]` (enabled by default)
+  rejects uncooperative interior mutability (`std::sync::Mutex`, `RefCell`, ...)
+  and uncooperative shared pointers (`Arc`, `Rc`).
+
+## Quick Start
+
+Add `trashpit` to `Cargo.toml`:
+
+```toml
+[dependencies]
+trashpit = "0.1"
+```
+
+Create a reference cycle and collect it once unreachable:
+
+```rust
+use trashpit::{Gc, GcMutex, Trace, collect};
+
+#[derive(Trace)]
+struct Node {
+    name: &'static str,
+    next: GcMutex<Option<Gc<Node>>>,
+}
+
+let weak = {
+    let a = Gc::new(Node { name: "a", next: GcMutex::new(None) });
+    let b = Gc::new(Node { name: "b", next: GcMutex::new(Some(a.clone())) });
+    *a.next.lock() = Some(b.clone());
+
+    assert_eq!(a.name, "a");
+    Gc::downgrade(&a)
+};
+
+// `a` and `b` keep each other alive until cycle collection runs.
+collect();
+assert!(weak.upgrade().is_none());
+```
+
+Inline slices with `GcSlice` / `ThinGc`:
+
+```rust
+use trashpit::{GcSlice, ThinGc};
+
+let nums: GcSlice<u64> = GcSlice::from([1, 2, 3, 4]);
+assert_eq!(nums.slice(), &[1, 2, 3, 4]);
+
+let tagged = ThinGc::from_header_and_slice("tag", &[10u32, 20, 30]);
+assert_eq!(*tagged.header(), "tag");
+assert_eq!(tagged.slice(), &[10, 20, 30]);
+```
+
+## Deriving `Trace`
+
+`#[derive(Trace)]` generates `MAY_CYCLE`, `is_acyclic`, and `trace` for structs
+and enums, failing to compile if any non-ignored field does not implement
+`Trace`. Direct self-recursion is detected automatically.
+
+| Attribute | Target | Effect |
+| --- | --- | --- |
+| `#[trace(ignore)]` | field / enum variant | Exclude from `MAY_CYCLE`, `is_acyclic`, `trace`, and generic bounds. |
+| `#[trace(cyclic)]` | struct / enum | Set `MAY_CYCLE = true` directly (breaks `E0391` on mutually recursive types or type aliases). |
+| `#[trace(acyclic)]` | struct / enum | Set `MAY_CYCLE = false` (still verifies every non-ignored field implements `Trace`). |
+| `#[trace(bound = "...")]` | struct / enum | Replace auto-generated `Trace` bounds on generic parameters (`""` for none). |
+| `#[trace(crate = path)]` | struct / enum | Override the `::trashpit` path in generated code. |
+
+## Feature Flags
+
+| Feature | Default | Enables |
+| --- | --- | --- |
+| `derive` | yes | Re-exports `#[derive(Trace)]` from `trashpit-derive`. |
+| `arcstr` | no | `Trace` for `arcstr::ArcStr` and `arcstr::Substr`. |
+| `arrayvec` | no | `Trace` for `arrayvec::ArrayVec` and `arrayvec::ArrayString`. |
+| `bytes` | no | `Trace` for `bytes::Bytes` and `bytes::BytesMut`. |
+| `compact_str` | no | `Trace` for `compact_str::CompactString`. |
+| `smallvec` | no | `Trace` for `smallvec::SmallVec`. |
+
+## Things to Know
+
+- **Locks in `Drop` and automatic collection**: dropping a cyclic `Gc` or
+  `ThinGc` can run automatic cycle collection synchronously on the dropping
+  thread, which runs `Drop` on unrelated unreachable cycles. Do not hold a lock
+  across a `Gc` drop if any reachable `Drop` might acquire that lock — drop
+  `Gc` handles after releasing locks, or disable automatic collection with
+  `trashpit::set_collect_threshold(usize::MAX)`.
+- **`weak_count` is an upper bound**: `Gc::weak_count` / `ThinGc::weak_count`
+  may include internal dirty-buffer or collector pins in addition to user weak
+  handles.
+- **Count limits**: cloning aborts if strong count reaches `2^29` or weak count
+  reaches `2^23`.
+- **Architecture**: see [`DESIGN.md`](DESIGN.md) for the header bit layout,
+  static-subgraph validation protocol, write/drop barriers, and proof sketch.
+
+## License
+
+Dual-licensed under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)
+at your option.

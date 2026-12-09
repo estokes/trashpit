@@ -69,27 +69,70 @@ pub struct TraceAbort;
 /// Result returned by [`Trace::trace`].
 pub type TraceResult = Result<(), TraceAbort>;
 
-/// Types whose outgoing `Gc` references and cooperative locks can be traced by
-/// the cycle collector.
+/// Types whose outgoing [`Gc`](crate::Gc), [`ThinGc`](crate::ThinGc), and
+/// cooperative lock fields can be visited by the cycle collector.
+///
+/// Prefer `#[derive(Trace)]` (enabled by default via the `derive` feature)
+/// whenever possible; manual implementations are `unsafe` because violating the
+/// soundness rules below can cause live locks to be cleared or the process to
+/// abort.
 ///
 /// # Safety
-/// See module-level safety contract.
+///
+/// Violations of these **soundness** rules can cause the collector to clear
+/// locks on live allocations, deadlock, or abort the process:
+///
+/// 1. [`trace`](Self::trace) must only visit [`Gc`](crate::Gc),
+///    [`ThinGc`](crate::ThinGc), and cooperative lock values directly owned by
+///    `self`, and must visit each owned handle **at most once** per `trace`
+///    call. Never fabricate or duplicate handles (for example via
+///    [`WeakGc::upgrade`](crate::WeakGc::upgrade) or a static/global).
+/// 2. Between repeated `trace` calls on the same `self`, the set of visited
+///    handles and locks must not change unless a cooperative lock
+///    ([`GcMutex`](crate::GcMutex), [`GcRwLock`](crate::GcRwLock),
+///    [`GcOnceLock`](crate::GcOnceLock)) guarding them was written in between.
+/// 3. `trace` runs while the collector holds its internal lock and pin flags.
+///    It must not clone or drop `Gc`/`ThinGc` handles, call `WeakGc::upgrade`
+///    or `WeakThinGc::upgrade`, acquire non-cooperative locks that could
+///    deadlock with [`collect`](crate::collect), or panic (a panic inside
+///    `trace` aborts the process).
+///
+/// # Completeness (cycle reclamation)
+///
+/// Violations of these rules are memory-safe (they never cause UB or clear live
+/// locks), but prevent unreachable cycles from being reclaimed:
+///
+/// 1. Visit every owned `Gc`, `ThinGc`, and cooperative lock reachable through
+///    `self`.
+/// 2. Keep interior mutability over `Gc`/`ThinGc` inside cooperative locks and
+///    do not route cycles through uncooperative shared pointers (`Arc`, `Rc`).
+/// 3. Only set [`MAY_CYCLE`](Self::MAY_CYCLE) to `false` or return `true` from
+///    [`is_acyclic`](Self::is_acyclic) when `self` cannot transitively reach
+///    any cooperative lock.
+/// 4. The hasher of a `HashMap` or `HashSet` is not traced, so a custom
+///    `BuildHasher` must not hold `Gc`/`ThinGc` handles.
 pub unsafe trait Trace {
     /// Whether values of this type can ever transitively reach a cooperative lock.
-    /// When `false`, `Gc<Self>::drop` compiles down to plain `Arc::drop`.
+    ///
+    /// When `false`, `Gc<Self>::drop` and `ThinGc<H, T>::drop` compile down to
+    /// plain reference-counted drops with zero collector traffic.
     const MAY_CYCLE: bool = true;
 
-    /// Dynamic fast path: `true` iff this value currently cannot transitively reach
-    /// any cooperative lock. Must always return `true` when `MAY_CYCLE == false`.
+    /// Dynamic fast path: returns `true` if this value currently cannot
+    /// transitively reach any cooperative lock.
+    ///
+    /// Must always return `true` when [`MAY_CYCLE`](Self::MAY_CYCLE) is `false`.
     #[inline]
     fn is_acyclic(&self) -> bool {
         !Self::MAY_CYCLE
     }
 
-    /// Visit every `Gc`, `ThinGc`, and cooperative lock owned by `self`.
+    /// Visit every [`Gc`](crate::Gc), [`ThinGc`](crate::ThinGc), and
+    /// cooperative lock owned by `self`.
     ///
-    /// Returns `Err(TraceAbort)` if a cooperative lock could not be `try_read`-locked
-    /// or was modified during the current collection epoch.
+    /// Returns `Err(TraceAbort)` if a cooperative lock is contended or was
+    /// modified during the current collection epoch, signaling the collector to
+    /// conservatively treat the owning allocation as reachable.
     fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult;
 }
 

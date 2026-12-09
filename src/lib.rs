@@ -1,22 +1,101 @@
-//! Thread-safe cycle-collecting reference-counted pointers with cooperative
+//! Thread-safe, cycle-collecting reference-counted pointers with cooperative
 //! interior mutability.
 //!
-//! `trashpit` provides 8-byte [`Gc<T>`] and [`ThinGc<H, T>`] pointers (plus weak
-//! handles [`WeakGc<T>`] and [`WeakThinGc<H, T>`]) alongside cooperative locks
-//! ([`GcMutex<T>`], [`GcRwLock<T>`], [`GcOnceLock<T>`]).
+//! `trashpit` provides 8-byte shared pointers ([`Gc<T>`], [`ThinGc<H, T>`],
+//! [`GcSlice<T>`]) and weak handles ([`WeakGc<T>`], [`WeakThinGc<H, T>`])
+//! paired with collector-aware locks ([`GcMutex<T>`], [`GcRwLock<T>`],
+//! [`GcOnceLock<T>`]).
 //!
-//! Types implementing [`Trace`] must keep all interior mutability over `Gc`/`ThinGc`
-//! inside `trashpit`'s cooperative locks and must not route cycles through
-//! uncooperative shared pointers (`std::sync::Arc`, `triomphe::Arc`).
+//! Acyclic values drop immediately at `Arc` speed without touching the cycle
+//! collector. Reference cycles that become unreachable are reclaimed
+//! concurrently without stop-the-world pauses or recursive stack traversal.
+//!
+//! # Quick start
+//!
+//! Derive [`Trace`] (enabled by default via the `derive` feature), store cyclic
+//! back-references inside a cooperative lock, and call [`collect`] (or let
+//! automatic collection run on drop):
+//!
+//! ```
+//! # #[cfg(feature = "derive")]
+//! # {
+//! use trashpit::{Gc, GcMutex, Trace, collect};
+//!
+//! #[derive(Trace)]
+//! struct Node {
+//!     label: &'static str,
+//!     next: GcMutex<Option<Gc<Node>>>,
+//! }
+//!
+//! let weak = {
+//!     let a = Gc::new(Node { label: "a", next: GcMutex::new(None) });
+//!     let b = Gc::new(Node { label: "b", next: GcMutex::new(Some(a.clone())) });
+//!     *a.next.lock() = Some(b.clone());
+//!     assert_eq!(a.label, "a");
+//!     Gc::downgrade(&a)
+//! };
+//!
+//! collect();
+//! assert!(weak.upgrade().is_none());
+//! # }
+//! ```
+//!
+//! For inline variable-length slices behind a single 8-byte pointer, use
+//! [`ThinGc<H, T>`] or [`GcSlice<T>`]:
+//!
+//! ```
+//! use trashpit::{GcSlice, ThinGc};
+//!
+//! let slice: GcSlice<u64> = GcSlice::from([1, 2, 3]);
+//! assert_eq!(slice.slice(), &[1, 2, 3]);
+//!
+//! let tagged = ThinGc::from_header_and_slice("header", &[10u32, 20]);
+//! assert_eq!(*tagged.header(), "header");
+//! assert_eq!(tagged.slice(), &[10, 20]);
+//! ```
+//!
+//! # Acyclicity fast paths
+//!
+//! - **Static**: types that cannot transitively reach a cooperative lock set
+//!   [`Trace::MAY_CYCLE`] to `false`. Dropping `Gc<T>` or `ThinGc<H, T>` for
+//!   such types compiles down to plain reference counting with zero collector
+//!   overhead.
+//! - **Dynamic**: cycle-capable types (such as a dynamic `Value` enum or a
+//!   persistent collection) track an `ACYCLIC` bit in each allocation's header
+//!   via [`Trace::is_acyclic`]. Acyclic instances still take the lock-free fast
+//!   path. Copy-on-write callers that track acyclicity incrementally can mutate
+//!   in place without writing the header via [`Gc::get_mut_acyclic`] and
+//!   [`Gc::make_mut_acyclic`].
+//!
+//! # Enforced [`Trace`] discipline
+//!
+//! Types implementing [`Trace`] must keep all interior mutability over
+//! `Gc`/`ThinGc` inside `trashpit`'s cooperative locks ([`GcMutex`],
+//! [`GcRwLock`], [`GcOnceLock`]) and must not route cycles through
+//! uncooperative shared pointers (`std::sync::Arc`, `std::rc::Rc`).
+//! `#[derive(Trace)]` enforces this at compile time.
 //!
 //! # Automatic collection and `Drop`
 //!
-//! Dropping a cyclic `Gc` or `ThinGc` handle can trigger automatic cycle
+//! Dropping a cyclic [`Gc`] or [`ThinGc`] handle can trigger automatic cycle
 //! collection synchronously on the dropping thread, running `Drop`
 //! implementations of unrelated unreachable cycles. Therefore, `Drop`
 //! implementations reachable from a `Gc` must not acquire locks that might be
 //! held across a `Gc`/`ThinGc` drop; release such locks before dropping `Gc`
 //! handles or disable automatic collection via [`set_collect_threshold`].
+//!
+//! # Feature flags
+//!
+//! - `derive` *(enabled by default)*: re-exports `#[derive(Trace)]` from
+//!   `trashpit-derive`.
+//! - `arcstr`: implements [`Trace`] for `arcstr::ArcStr` and `arcstr::Substr`.
+//! - `arrayvec`: implements [`Trace`] for `arrayvec::ArrayVec` and
+//!   `arrayvec::ArrayString`.
+//! - `bytes`: implements [`Trace`] for `bytes::Bytes` and `bytes::BytesMut`.
+//! - `compact_str`: implements [`Trace`] for `compact_str::CompactString`.
+//! - `smallvec`: implements [`Trace`] for `smallvec::SmallVec`.
+
+#![warn(missing_docs)]
 
 mod collect;
 mod gc;

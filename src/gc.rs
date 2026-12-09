@@ -55,12 +55,39 @@ impl<T: Trace + 'static> GcBox<T> {
 }
 
 /// Thread-safe, 8-byte cycle-collecting reference-counted pointer.
+///
+/// `Gc<T>` behaves like `Arc<T>`, except that reference cycles formed through
+/// `trashpit`'s cooperative locks ([`GcMutex`](crate::GcMutex),
+/// [`GcRwLock`](crate::GcRwLock), [`GcOnceLock`](crate::GcOnceLock)) are
+/// reclaimed by the cycle collector instead of leaking.
+///
+/// Both `Gc<T>` and `Option<Gc<T>>` are pointer-sized (8 bytes on 64-bit
+/// targets). When `T::MAY_CYCLE` is `false`, cloning and dropping `Gc<T>`
+/// compiles down to plain atomic reference counting with zero collector
+/// overhead.
+///
+/// # Examples
+///
+/// ```
+/// use trashpit::Gc;
+///
+/// let a = Gc::new(42u64);
+/// let b = a.clone();
+/// assert_eq!(*a, 42);
+/// assert!(Gc::ptr_eq(&a, &b));
+/// assert_eq!(Gc::strong_count(&a), 2);
+/// ```
 pub struct Gc<T: Trace + 'static> {
     ptr: NonNull<GcBox<T>>,
     _marker: PhantomData<T>,
 }
 
 /// Non-owning weak handle to a [`Gc<T>`] allocation.
+///
+/// Created with [`Gc::downgrade`] and upgraded back to a strong [`Gc<T>`] via
+/// [`WeakGc::upgrade`]. Weak handles do not prevent an allocation or a cycle
+/// containing it from being collected; once the value is dropped or collected,
+/// [`upgrade`](Self::upgrade) returns `None`.
 pub struct WeakGc<T: Trace + 'static> {
     ptr: NonNull<GcBox<T>>,
     _marker: PhantomData<T>,
@@ -95,6 +122,10 @@ impl<T: Trace + 'static> Gc<T> {
         }
     }
 
+    /// Allocate a new cycle-collected `Gc<T>` containing `value`.
+    ///
+    /// Computes the initial dynamic `ACYCLIC` fast-path flag from
+    /// `T::MAY_CYCLE` and [`Trace::is_acyclic`].
     #[inline]
     pub fn new(value: T) -> Self
     where
@@ -109,18 +140,23 @@ impl<T: Trace + 'static> Gc<T> {
         unsafe { &(*self.ptr.as_ptr()).header }
     }
 
-    /// Raw pointer to the contained value, preserving full allocation provenance
-    /// (safe to cast to `*mut T` when uniquely owned after `make_mut`).
+    /// Return a raw pointer to the contained value.
+    ///
+    /// The returned pointer preserves full read/write allocation provenance
+    /// (safe to cast to `*mut T` when uniquely owned, for example after
+    /// [`make_mut`](Self::make_mut)). Does not change reference counts.
     #[inline(always)]
     pub fn as_ptr(this: &Self) -> *const T {
         unsafe { (*this.ptr.as_ptr()).value.get().cast::<T>() }
     }
 
+    /// Return `true` if `this` and `other` point to the same allocation.
     #[inline(always)]
     pub fn ptr_eq(this: &Self, other: &Self) -> bool {
         this.ptr == other.ptr
     }
 
+    /// Return the number of strong [`Gc<T>`] handles to this allocation.
     #[inline(always)]
     pub fn strong_count(this: &Self) -> usize {
         this.header().strong_count()
@@ -137,6 +173,8 @@ impl<T: Trace + 'static> Gc<T> {
         this.header().weak_count()
     }
 
+    /// Return `true` if this allocation is statically or dynamically marked
+    /// acyclic and therefore uses the lock-free drop fast path.
     #[inline(always)]
     pub fn is_acyclic(this: &Self) -> bool {
         !T::MAY_CYCLE || this.header().is_acyclic()
@@ -279,6 +317,14 @@ impl Drop for AcyclicGuard<'_> {
 }
 
 impl<T: Trace + Clone + Send + Sync + 'static> Gc<T> {
+    /// Make a mutable reference into the given `Gc`, cloning the inner value
+    /// into a fresh allocation if there are other strong, weak, or collector
+    /// references.
+    ///
+    /// Conservatively clears the dynamic `ACYCLIC` flag when `T::MAY_CYCLE` is
+    /// `true`. Call [`refresh_acyclic`](Self::refresh_acyclic) afterward or use
+    /// [`make_mut_acyclic`](Self::make_mut_acyclic) to preserve `ACYCLIC` across
+    /// copy-on-write updates.
     #[inline]
     pub fn make_mut(this: &mut Self) -> &mut T {
         if !this.header().try_get_mut(this.ptr.cast(), T::MAY_CYCLE) {
@@ -470,6 +516,8 @@ impl<T: Trace + 'static> WeakGc<T> {
         }
     }
 
+    /// Return the number of strong [`Gc<T>`] handles to this allocation, or `0`
+    /// if the allocation has already been dropped or collected.
     #[inline(always)]
     pub fn strong_count(&self) -> usize {
         self.header().strong_count()
@@ -484,11 +532,17 @@ impl<T: Trace + 'static> WeakGc<T> {
         self.header().weak_count()
     }
 
+    /// Return `true` if `self` and `other` point to the same allocation.
     #[inline(always)]
     pub fn ptr_eq(&self, other: &Self) -> bool {
         self.ptr == other.ptr
     }
 
+    /// Return a raw pointer to the contained value.
+    ///
+    /// The returned pointer may be dangling if all strong handles have been
+    /// dropped or collected; do not dereference without calling
+    /// [`upgrade`](Self::upgrade) first.
     #[inline(always)]
     pub fn as_ptr(&self) -> *const T {
         unsafe { (&raw const (*self.ptr.as_ptr()).value).cast::<T>() }

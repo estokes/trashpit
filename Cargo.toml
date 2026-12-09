@@ -4,9 +4,21 @@ members = ["trashpit-derive"]
 [package]
 name = "trashpit"
 version = "0.1.0"
+authors = ["Eric Stokes <eestokes@pm.me>"]
 edition = "2024"
+rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 description = "Thread-safe cycle-collecting reference-counted pointers with cooperative locks"
+readme = "README.md"
+repository = "https://github.com/estokes/trashpit"
+documentation = "https://docs.rs/trashpit"
+keywords = ["gc", "cycle-collector", "arc", "rc", "memory-management"]
+categories = ["memory-management", "concurrency", "data-structures"]
+exclude = ["review.json"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["derive"]
@@ -33,4 +45,4 @@ parking_lot = "0.13"
 loom = "0.7"
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(docsrs)'] }

@@ -32,8 +32,10 @@ use std::{
 /// ```
 #[repr(C)]
 pub struct HeaderSlice<H, T: ?Sized> {
+    /// User-defined header stored inline before the slice.
     pub header: H,
     length: usize,
+    /// Trailing slice elements stored inline in the same allocation.
     pub slice: T,
 }
 
@@ -177,6 +179,13 @@ impl<H: Trace + 'static, T: Trace + 'static> ThinVTable<H, T> {
 }
 
 /// Single-word (8-byte) cycle-collected header + inline slice pointer.
+///
+/// Stores the GC header, a user header `H`, the slice length, and the trailing
+/// `[T]` elements in one heap allocation behind a single pointer (similar to
+/// `triomphe::ThinArc`). Both `ThinGc<H, T>` and `Option<ThinGc<H, T>>` are
+/// pointer-sized.
+///
+/// When no extra header is needed, use the [`GcSlice<T>`] alias (`ThinGc<(), T>`).
 pub struct ThinGc<H: Trace + 'static, T: Trace + 'static> {
     // Raw allocation base pointer (`NonNull<u8>`) preserves full provenance over the
     // trailing slice under Miri / Stacked Borrows.
@@ -185,6 +194,10 @@ pub struct ThinGc<H: Trace + 'static, T: Trace + 'static> {
 }
 
 /// Non-owning thin weak handle to a [`ThinGc<H, T>`].
+///
+/// Created with [`ThinGc::downgrade`] and upgraded via
+/// [`WeakThinGc::upgrade`]. Pointer-sized, with niche optimization for
+/// `Option<WeakThinGc<H, T>>`.
 pub struct WeakThinGc<H: Trace + 'static, T: Trace + 'static> {
     ptr: NonNull<u8>,
     _marker: PhantomData<ThinGcBox<H, [T]>>,
@@ -309,7 +322,9 @@ impl<H: Trace + 'static, T: Trace + 'static> ThinGc<H, T> {
 
     /// Allocate a `ThinGc` from a header and an exact-size iterator.
     ///
-    /// Panics if the iterator yields fewer elements than `items.len()`.
+    /// # Panics
+    /// Panics if the iterator yields fewer elements than `items.len()`, or if
+    /// the combined layout overflows `isize::MAX`.
     pub fn from_header_and_iter<I>(header: H, items: I) -> Self
     where
         H: Send + Sync,
@@ -319,6 +334,7 @@ impl<H: Trace + 'static, T: Trace + 'static> ThinGc<H, T> {
         Self::from_header_and_iter_inner(header, items, None)
     }
 
+    /// Allocate a `ThinGc` from a header and a slice by cloning each element.
     pub fn from_header_and_slice(header: H, slice: &[T]) -> Self
     where
         H: Send + Sync,
@@ -339,26 +355,31 @@ impl<H: Trace + 'static, T: Trace + 'static> ThinGc<H, T> {
         ptr::slice_from_raw_parts(self.ptr.as_ptr(), len) as *const ThinGcBox<H, [T]>
     }
 
+    /// Return a raw fat pointer to the inline [`HeaderSlice<H, [T]>`].
     #[inline(always)]
     pub fn as_ptr(this: &Self) -> *const HeaderSlice<H, [T]> {
         unsafe { data_ptr_mut::<H, T>(this.ptr) as *const _ }
     }
 
+    /// Return `true` if `this` and `other` point to the same allocation.
     #[inline(always)]
     pub fn ptr_eq(this: &Self, other: &Self) -> bool {
         this.ptr == other.ptr
     }
 
+    /// Return a shared reference to the inline user header.
     #[inline(always)]
     pub fn header(&self) -> &H {
         &self.deref().header
     }
 
+    /// Return a shared reference to the inline trailing slice.
     #[inline(always)]
     pub fn slice(&self) -> &[T] {
         &self.deref().slice
     }
 
+    /// Return the number of strong [`ThinGc<H, T>`] handles to this allocation.
     #[inline(always)]
     pub fn strong_count(this: &Self) -> usize {
         this.gc_header().strong_count()
@@ -375,6 +396,8 @@ impl<H: Trace + 'static, T: Trace + 'static> ThinGc<H, T> {
         this.gc_header().weak_count()
     }
 
+    /// Return `true` if this allocation is statically or dynamically marked
+    /// acyclic and therefore uses the lock-free drop fast path.
     #[inline(always)]
     pub fn is_acyclic(this: &Self) -> bool {
         !ThinVTable::<H, T>::MAY_CYCLE || this.gc_header().is_acyclic()
@@ -389,6 +412,12 @@ impl<H: Trace + 'static, T: Trace + 'static> ThinGc<H, T> {
         WeakThinGc { ptr: this.ptr, _marker: PhantomData }
     }
 
+    /// Return `&mut HeaderSlice<H, [T]>` iff there are no other strong, weak,
+    /// or collector references to this allocation.
+    ///
+    /// Clears any recent local dirty-buffer pin first so thread-local recycling
+    /// succeeds. Conservatively clears the dynamic `ACYCLIC` flag when either
+    /// `H` or `T` can cycle.
     #[inline]
     pub fn get_mut(this: &mut Self) -> Option<&mut HeaderSlice<H, [T]>> {
         if this.gc_header().try_get_mut(this.ptr.cast(), ThinVTable::<H, T>::MAY_CYCLE) {
@@ -415,6 +444,8 @@ impl<H: Trace + 'static, T: Trace + 'static> ThinGc<H, T> {
         }
     }
 
+    /// Recompute the dynamic `ACYCLIC` fast-path flag from the header and every
+    /// slice element if this handle is uniquely owned.
     #[inline]
     pub fn refresh_acyclic(this: &mut Self) {
         if ThinVTable::<H, T>::MAY_CYCLE
@@ -450,6 +481,7 @@ where
 }
 
 impl<T: Trace + Send + Sync + 'static> ThinGc<(), T> {
+    /// Allocate a [`GcSlice<T>`] by cloning elements from `slice`.
     #[inline]
     pub fn from_slice(slice: &[T]) -> Self
     where
@@ -458,6 +490,10 @@ impl<T: Trace + Send + Sync + 'static> ThinGc<(), T> {
         Self::from_header_and_slice((), slice)
     }
 
+    /// Allocate a [`GcSlice<T>`] from an exact-size iterator.
+    ///
+    /// # Panics
+    /// Panics if the iterator yields fewer elements than `items.len()`.
     #[inline]
     pub fn from_exact_iter<I>(items: I) -> Self
     where
@@ -681,6 +717,8 @@ impl<H: Trace + 'static, T: Trace + 'static> WeakThinGc<H, T> {
         }
     }
 
+    /// Return the number of strong [`ThinGc<H, T>`] handles to this allocation,
+    /// or `0` if the allocation has already been dropped or collected.
     #[inline(always)]
     pub fn strong_count(&self) -> usize {
         self.gc_header().strong_count()
@@ -695,6 +733,7 @@ impl<H: Trace + 'static, T: Trace + 'static> WeakThinGc<H, T> {
         self.gc_header().weak_count()
     }
 
+    /// Return `true` if `self` and `other` point to the same allocation.
     #[inline(always)]
     pub fn ptr_eq(&self, other: &Self) -> bool {
         self.ptr == other.ptr
