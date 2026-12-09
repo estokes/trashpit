@@ -125,3 +125,20 @@ mod derive_compile_fail_tests {
     /// ```
     struct _CompileFailDoctests;
 }
+
+#[cfg(doctest)]
+mod guard_compile_fail_tests {
+    /// `AcyclicGuard<'a>` borrows the `Gc` exclusively, so `Gc::downgrade`
+    /// while the guard is live is rejected at compile time:
+    ///
+    /// ```compile_fail,E0502
+    /// use trashpit::Gc;
+    ///
+    /// let mut g = Gc::new(1u64);
+    /// let (v, guard) = Gc::get_mut_acyclic(&mut g).unwrap();
+    /// *v = 2;
+    /// let _w = Gc::downgrade(&g);
+    /// drop(guard);
+    /// ```
+    struct _GuardCompileFailDoctests;
+}

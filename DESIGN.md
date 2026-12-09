@@ -52,8 +52,17 @@ pub unsafe trait Trace {
 
 pub struct Gc<T: Trace + 'static>; // `Gc::new` bounds `T: Send + Sync`
 pub struct WeakGc<T: Trace + 'static>;
+pub struct AcyclicGuard<'a>;       // unwind-safe exclusive guard for acyclic COW mutation
 pub struct ThinGc<H: Trace + 'static, T: Trace + 'static>; // constructors bound `H: Send + Sync, T: Send + Sync`
 pub struct WeakThinGc<H: Trace + 'static, T: Trace + 'static>;
+
+// Dynamic `ACYCLIC` maintenance on `Gc<T>` (and `is_acyclic`/`set_acyclic`/`refresh_acyclic` on `ThinGc`):
+//   Gc::is_acyclic(&g) -> bool
+//   unsafe Gc::set_acyclic(&mut g, acyclic: bool)
+//   Gc::refresh_acyclic(&mut g)
+//   Gc::get_mut_acyclic(&mut g) -> Option<(&mut T, AcyclicGuard<'_>)>
+//   Gc::make_mut_acyclic(&mut g) -> (&mut T, AcyclicGuard<'_>)
+//   unsafe AcyclicGuard::keep_acyclic(self)
 
 pub struct GcMutex<T: Trace>; // 24 B for 8-byte payloads (`Option<Gc<U>>`); `MAY_CYCLE = T::MAY_CYCLE`
 pub struct GcRwLock<T: Trace>; // 24 B for 8-byte payloads (`Option<Gc<U>>`); `MAY_CYCLE = T::MAY_CYCLE`
@@ -63,7 +72,14 @@ pub fn collect();
 pub fn set_collect_threshold(drops: usize);
 ```
 
-<!-- CR claude for gemini: [doc-drift/low] Section 2 lists none of `Gc::set_acyclic`, `Gc::refresh_acyclic`, `Gc::get_mut_acyclic`, `Gc::make_mut_acyclic` or `AcyclicGuard`, and no section states the rules they rest on: the dynamic `ACYCLIC` bit changes only while the box is uniquely held (strong 1, weak 1, no pin), under a plain `Release` store; it is frozen while the box is shared; a wrong `true` leaks a cycle but is memory-safe. immutable-chunkmap's `gc` mode is built on these. (tc-16) -->
+<!-- XCR claude for gemini: [doc-drift/low] Section 2 lists none of `Gc::set_acyclic`, `Gc::refresh_acyclic`, `Gc::get_mut_acyclic`, `Gc::make_mut_acyclic` or `AcyclicGuard`, and no section states the rules they rest on: the dynamic `ACYCLIC` bit changes only while the box is uniquely held (strong 1, weak 1, no pin), under a plain `Release` store; it is frozen while the box is shared; a wrong `true` leaks a cycle but is memory-safe. immutable-chunkmap's `gc` mode is built on these. (tc-16) -->
+<!-- 2026-12-08 gemini: Listed the dynamic ACYCLIC API in Section 2 and documented the exclusive-ownership, Release-store, freeze-while-shared, and leak-vs-memory-safety rules in the new 'Dynamic ACYCLIC Rules' subsection. -->
+
+### Dynamic `ACYCLIC` Rules
+- `ACYCLIC` is frozen for as long as a box is shared (more than one strong handle, any `WeakGc`, dirty-buffer pin, or collector pin).
+- It may only change while the box is exclusively owned (`strong == 1, weak == 1, !DIRTY, !DFS_PIN, !VALUE_DROPPED, !DYING, in_drop == 0`, established by `try_claim_unique`'s `Acquire` load after clearing any local dirty pin), written via a plain `Release` store (`counts.store(..., Release)`). Because no other thread can access the box during exclusive ownership, the `Release` store cannot lose concurrent count updates and starts a valid release sequence for subsequent RMWs.
+- `Gc::get_mut` and `Gc::make_mut` conservatively clear `ACYCLIC` before returning `&mut T`. `Gc::get_mut_acyclic` and `Gc::make_mut_acyclic` instead return `(&mut T, AcyclicGuard<'_>)`, borrowing `this` exclusively for `'a` so the caller cannot clone, downgrade, or drop `this` while mutating; dropping the guard (normally or on panic unwind) clears `ACYCLIC`, while `unsafe AcyclicGuard::keep_acyclic(self)` disarms the guard with zero writes to `counts`.
+- Setting `ACYCLIC = false` conservatively is always safe (it merely uses the collector's slow drop path). Falsely asserting `ACYCLIC = true` (via `set_acyclic` or `keep_acyclic`) on a box that can reach a cooperative lock will leak cycles through that box, but remains memory-safe (no UB). `immutable-chunkmap`'s `gc` mode builds its zero-write acyclic COW path on these primitives.
 
 ### Enforced `Trace` Discipline
 - **`#[derive(Trace)]`** (`trashpit-derive`, enabled by default via the `derive` feature): generates `MAY_CYCLE`, `is_acyclic`, and `trace` from all non-ignored fields, rejecting unions and any non-`Trace` field. Detects direct self-recursion automatically (`MAY_CYCLE = true` to avoid `E0391`); supports `#[trace(ignore)]` on fields/variants, `#[trace(cyclic)]` / `#[trace(acyclic)]`, `#[trace(bound = "...")]`, and `#[trace(crate = ...)]`.

@@ -206,21 +206,16 @@ impl<T: Trace + 'static> Gc<T> {
         }
     }
 
-    /// Return `(&mut T, AcyclicGuard)` iff `this` is uniquely owned, without
-    /// preemptively clearing the dynamic `ACYCLIC` flag.
+    /// Return `(&mut T, AcyclicGuard<'_>)` iff `this` is uniquely owned,
+    /// without preemptively clearing the dynamic `ACYCLIC` flag.
     ///
-    /// Dropping the returned [`AcyclicGuard`] (including on panic unwind)
-    /// clears `ACYCLIC`. Call [`AcyclicGuard::keep_acyclic`] after mutating to
-    /// preserve `ACYCLIC` with zero writes to the header.
-    ///
-    /// # Safety
-    /// - The returned [`AcyclicGuard`] must be dropped or passed to
-    ///   [`keep_acyclic`](AcyclicGuard::keep_acyclic) before `this` is dropped,
-    ///   cloned, or shared with another thread.
-    /// - Calling [`keep_acyclic`](AcyclicGuard::keep_acyclic) on an acyclic
-    ///   allocation requires that the mutated value remains acyclic.
+    /// Both the `&mut T` and the [`AcyclicGuard`] borrow `this` exclusively, so
+    /// `this` cannot be cloned, downgraded, or dropped while the guard is live.
+    /// Dropping the guard (including on panic unwind) clears `ACYCLIC`; call
+    /// [`AcyclicGuard::keep_acyclic`] after mutating to preserve `ACYCLIC` with
+    /// zero writes to the header.
     #[inline]
-    pub unsafe fn get_mut_acyclic(this: &mut Self) -> Option<(&mut T, AcyclicGuard)> {
+    pub fn get_mut_acyclic(this: &mut Self) -> Option<(&mut T, AcyclicGuard<'_>)> {
         let cur = this.header().try_claim_unique(this.ptr.cast(), T::MAY_CYCLE)?;
         let guard =
             AcyclicGuard::new(this.ptr.cast(), cur, T::MAY_CYCLE && (cur & ACYCLIC) != 0);
@@ -229,7 +224,7 @@ impl<T: Trace + 'static> Gc<T> {
     }
 }
 
-// CR claude for gemini: [risk/medium] `AcyclicGuard::drop` stores the count
+// XCR claude for gemini: [risk/medium] `AcyclicGuard::drop` stores the count
 // word it saw at claim time, and the guard has no lifetime, so nothing stops
 // `this` being used while the guard is alive. The contract on
 // `Gc::get_mut_acyclic` forbids only dropping, cloning or sharing it;
@@ -244,31 +239,45 @@ impl<T: Trace + 'static> Gc<T> {
 // is the only unsafe obligation left. chunkmap's pooled `make_mut_acyclic`
 // needs a raw reborrow to return the guard from its `Some` arm, and
 // `PtrMode::AcyclicGuard` becomes a generic associated type. (tc-15)
+// 2026-12-08 gemini: Added exclusive lifetime 'a to AcyclicGuard<'a>, made
+// Gc::{get,make}_mut_acyclic safe and AcyclicGuard::keep_acyclic unsafe, and
+// pinned the downgrade-while-live repro as an E0502 compile_fail doctest in
+// src/lib.rs (guard_compile_fail_tests).
 /// Unwind-safe guard returned by [`Gc::get_mut_acyclic`] and
 /// [`Gc::make_mut_acyclic`].
 ///
-/// Clears the allocation's dynamic `ACYCLIC` flag on drop (including during a
-/// panic unwind) unless disarmed via [`keep_acyclic`](Self::keep_acyclic).
-pub struct AcyclicGuard {
+/// Borrows the `Gc` exclusively for `'a` and clears the allocation's dynamic
+/// `ACYCLIC` flag on drop (including during a panic unwind) unless disarmed
+/// via [`keep_acyclic`](Self::keep_acyclic).
+pub struct AcyclicGuard<'a> {
     header: Option<NonNull<GcHeader>>,
     cur: u64,
+    _marker: PhantomData<&'a mut ()>,
 }
 
-impl AcyclicGuard {
+impl<'a> AcyclicGuard<'a> {
     #[inline(always)]
     fn new(header: NonNull<GcHeader>, cur: u64, armed: bool) -> Self {
-        Self { header: if armed { Some(header) } else { None }, cur }
+        Self {
+            header: if armed { Some(header) } else { None },
+            cur,
+            _marker: PhantomData,
+        }
     }
 
     /// Disarm the guard, preserving the allocation's `ACYCLIC` flag with zero
     /// writes to the header.
+    ///
+    /// # Safety
+    /// If the allocation was acyclic, the mutated value must remain acyclic
+    /// (unable to transitively reach any cooperative lock).
     #[inline(always)]
-    pub fn keep_acyclic(self) {
+    pub unsafe fn keep_acyclic(self) {
         std::mem::forget(self);
     }
 }
 
-impl Drop for AcyclicGuard {
+impl Drop for AcyclicGuard<'_> {
     #[inline]
     fn drop(&mut self) {
         if let Some(header) = self.header {
@@ -304,14 +313,12 @@ impl<T: Trace + Clone + Send + Sync + 'static> Gc<T> {
     /// Copy-on-write mutation like [`make_mut`](Self::make_mut), preserving
     /// `ACYCLIC` on both the unique fast path and the shared clone path.
     ///
-    /// Dropping the returned [`AcyclicGuard`] (including on panic unwind)
-    /// clears `ACYCLIC`; call [`AcyclicGuard::keep_acyclic`] to preserve it
-    /// with zero writes to the header.
-    ///
-    /// # Safety
-    /// Same contract as [`get_mut_acyclic`](Self::get_mut_acyclic).
+    /// Both the `&mut T` and the [`AcyclicGuard`] borrow `this` exclusively.
+    /// Dropping the guard (including on panic unwind) clears `ACYCLIC`; call
+    /// [`AcyclicGuard::keep_acyclic`] to preserve it with zero writes to the
+    /// header.
     #[inline]
-    pub unsafe fn make_mut_acyclic(this: &mut Self) -> (&mut T, AcyclicGuard) {
+    pub fn make_mut_acyclic(this: &mut Self) -> (&mut T, AcyclicGuard<'_>) {
         let cur = match this.header().try_claim_unique(this.ptr.cast(), T::MAY_CYCLE) {
             Some(cur) => cur,
             None => Self::clone_unique_acyclic(this),
