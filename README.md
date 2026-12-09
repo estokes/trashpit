@@ -11,6 +11,45 @@ unreachable are reclaimed concurrently without stop-the-world pauses.
 
 [API documentation on docs.rs](https://docs.rs/trashpit) · [Design document](DESIGN.md)
 
+## Why `trashpit`?
+
+Most Rust GC crates either thread arena/rooting tokens through every function
+signature (`gc-arena`), pay root-table overhead and require a separate
+`Finalize` trait instead of `Drop` (`rust-gc`, `shredder`), or try to collect
+cycles across arbitrary `Mutex`/`RefCell` types where the collector cannot
+observe edge writes or break cycles cleanly.
+
+`trashpit` makes one deliberate constraint: **all interior mutability over
+`Gc`/`ThinGc` must live inside `trashpit`'s cooperative locks (`GcMutex`,
+`GcRwLock`, `GcOnceLock`).** `Trace` is intentionally not implemented for
+`std::sync::{Mutex, RwLock, OnceLock}`, `parking_lot`, `Cell`, `RefCell`,
+`Arc`, or `Rc`, and there is no `Gc::new_cyclic`.
+
+Because every cycle in safe Rust must pass through at least one cooperative
+lock, `trashpit` gets speed and safety guarantees that generic collectors
+cannot:
+
+- **`Arc`-speed hot paths**: `Deref` is a plain pointer load (0 atomics),
+  `Clone` is a single `Relaxed` `fetch_add`, there is no global root table and
+  no `SeqCst` fence anywhere in the crate, and acyclic types or instances drop
+  straight through the lock-free `Arc` fast path.
+- **Ordinary Rust `Drop`, no `Finalize`**: once a cycle is proven unreachable,
+  the collector clears its cooperative locks, moves their payloads out, and
+  drops them outside the collector lock so normal reference counting tears down
+  every allocation in valid Rust drop order — never dangling pointers, never
+  UB, even if a custom `Drop` touches a peer's cleared lock (`lock` panics
+  cleanly; `lock_alive` returns `None`).
+- **Concurrent, non-STW collection**: each cooperative lock's write guard
+  stamps `write_epoch` before unlocking (and `GcOnceLock` needs no write
+  barrier at all), giving a race-free two-pass validation protocol using only
+  non-blocking `try_lock`/`try_write` on user locks — mutators never pause and
+  cannot deadlock the collector.
+- **Compile-time enforcement**: `#[derive(Trace)]` rejects uncooperative locks
+  and `Arc`/`Rc` at compile time rather than silently leaking or racing.
+
+See [`DESIGN.md`](DESIGN.md) for the full design rationale, comparison table,
+bit layout, and concurrency protocol.
+
 ## Highlights
 
 - **8-byte pointers with niche optimization**: `Gc<T>`, `WeakGc<T>`,
