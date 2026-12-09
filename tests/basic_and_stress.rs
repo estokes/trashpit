@@ -975,6 +975,21 @@ fn with_mut_acyclic_preserves_and_clears_on_cyclic_or_panic() {
     assert!(matches!(*snap, DynVal::Int(2)));
     drop(snap);
 
+    // Dropping the guard after a shared `make_mut_acyclic` leaves the fresh
+    // clone an ordinary unique, unflagged box.
+    let snap = g.clone();
+    {
+        let (v, _guard) = Gc::make_mut_acyclic(&mut g);
+        *v = DynVal::Int(4);
+    }
+    assert!(!Gc::ptr_eq(&g, &snap));
+    assert!(!Gc::is_acyclic(&g));
+    assert_eq!(Gc::strong_count(&g), 1);
+    assert!(Gc::get_mut(&mut g).is_some());
+    drop(snap);
+    Gc::refresh_acyclic(&mut g);
+    assert!(Gc::is_acyclic(&g));
+
     // Dropping the guard clears ACYCLIC so cycles through `g` collect.
     let drops1 = StdArc::new(AtomicUsize::new(0));
     let cell = Gc::new(GcRwLock::new(None));
@@ -1004,6 +1019,59 @@ fn with_mut_acyclic_preserves_and_clears_on_cyclic_or_panic() {
     drop((cell2, g2));
     collect();
     assert_eq!(drops2.load(Ordering::SeqCst), 1);
+}
+
+// A collection holds a pin on every box in its graph from the moment it finds
+// the box. A mutator that takes the only handle out of the parent's lock in
+// that window must not see the box as uniquely owned: the collector is about
+// to trace it.
+#[test]
+fn box_found_by_a_running_collection_is_not_unique() {
+    struct Parent {
+        slot: GcMutex<Option<Gc<RwNode>>>,
+        armed: AtomicBool,
+        gate: StdArc<(Barrier, Barrier)>,
+    }
+
+    unsafe impl Trace for Parent {
+        fn trace(&self, visitor: &mut Visitor<'_>) -> TraceResult {
+            let res = self.slot.trace(visitor);
+            if self.armed.swap(false, Ordering::SeqCst) {
+                self.gate.0.wait();
+                self.gate.1.wait();
+            }
+            res
+        }
+    }
+
+    let drops = StdArc::new(AtomicUsize::new(0));
+    let gate = StdArc::new((Barrier::new(2), Barrier::new(2)));
+    let parent = Gc::new(Parent {
+        slot: GcMutex::new(Some(RwNode::new(1, drops.clone()))),
+        armed: AtomicBool::new(true),
+        gate: gate.clone(),
+    });
+    let mutator = thread::spawn({
+        let parent = parent.clone();
+        move || {
+            gate.0.wait();
+            let mut child = parent.slot.lock().take().unwrap();
+            let unique = Gc::get_mut(&mut child).is_some();
+            *parent.slot.lock() = Some(child);
+            gate.1.wait();
+            unique
+        }
+    });
+    drop(parent.clone());
+    collect();
+    assert!(!parent.armed.load(Ordering::SeqCst), "the parent was never traced");
+    assert!(
+        !mutator.join().unwrap(),
+        "get_mut succeeded on a box the collector had found and not yet traced"
+    );
+    drop(parent);
+    collect();
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
 }
 
 // Safe code can keep the flag on a value that reaches a lock by leaking the

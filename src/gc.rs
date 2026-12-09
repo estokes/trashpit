@@ -121,7 +121,7 @@ impl<T: Trace + 'static> Gc<T> {
     }
 
     #[inline(always)]
-    fn header(&self) -> &GcHeader {
+    pub(crate) fn header(&self) -> &GcHeader {
         unsafe { &(*self.ptr.as_ptr()).header }
     }
 

@@ -78,7 +78,7 @@ fn new_node_index() -> NodeIndex {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct BoxId(pub(crate) NonNull<GcHeader>);
 
-// SAFETY: `BoxId` is only dereferenced while holding a valid weak/strong pin.
+// SAFETY: `BoxId` is only dereferenced while holding a strong handle or a pin.
 unsafe impl Send for BoxId {}
 unsafe impl Sync for BoxId {}
 
@@ -455,7 +455,7 @@ pub(crate) fn note_dead_dirty_shell() {
 }
 
 /// If `id` sits near the tail of the current thread's local dirty buffer, remove
-/// it, clear `DIRTY`, and drop its weak pin. Used by `Gc::get_mut` and
+/// it, clear `DIRTY`, and release its pin. Used by `Gc::get_mut` and
 /// `Gc::try_unwrap` so thread-local recycling succeeds in O(1) without waiting on
 /// a collection.
 pub(crate) fn mark_clean_local(id: BoxId) {
@@ -1168,6 +1168,65 @@ mod test_hooks {
         drop(peer);
         drop(live);
         collect();
+    }
+
+    /// A strong count past 32 bits is cloned, dropped and compared in full. With
+    /// `2^40 - 1` handles that do not exist added to a self-referential ring, the
+    /// low half of its count equals the number of edges the collector finds, so
+    /// a collection that compared only that half would clear a live ring.
+    #[cfg(not(loom))]
+    #[test]
+    fn strong_count_past_32_bits_is_used_in_full() {
+        const PHANTOM: u64 = (1 << 40) - 1;
+        let _serial = serialize_hook_tests();
+        set_collect_threshold(usize::MAX);
+
+        let ring = Gc::new(RingNode { next: GcRwLock::new(None) });
+        *ring.next.write() = Some(ring.clone());
+        ring.header().counts.fetch_add(PHANTOM, Ordering::Relaxed);
+        drop(ring.clone());
+        assert_eq!(strong_of(ring.header().counts.load(Ordering::Relaxed)), PHANTOM + 2);
+        collect();
+        assert!(ring.next.read_alive().is_some(), "a live ring was cleared");
+
+        ring.header().counts.fetch_sub(PHANTOM, Ordering::Relaxed);
+        drop(ring);
+        collect();
+    }
+
+    #[cfg(not(loom))]
+    struct TwoEdges {
+        a: GcRwLock<Option<Gc<TwoEdges>>>,
+        b: GcRwLock<Option<Gc<TwoEdges>>>,
+    }
+
+    #[cfg(not(loom))]
+    unsafe impl Trace for TwoEdges {
+        fn trace(&self, v: &mut Visitor<'_>) -> TraceResult {
+            self.a.trace(v)?;
+            self.b.trace(v)
+        }
+    }
+
+    /// Tearing down a collected cycle drops handles to boxes that other handles
+    /// in the cycle still hold. Those boxes are `DYING`, so the drops must not
+    /// queue them for another collection.
+    #[cfg(not(loom))]
+    #[test]
+    fn teardown_of_a_collected_cycle_queues_nothing() {
+        let _serial = serialize_hook_tests();
+        set_collect_threshold(usize::MAX);
+        collect();
+
+        let new = || Gc::new(TwoEdges { a: GcRwLock::new(None), b: GcRwLock::new(None) });
+        let (x, y) = (new(), new());
+        *x.a.write() = Some(y.clone());
+        *x.b.write() = Some(y.clone());
+        *y.a.write() = Some(x.clone());
+        *y.b.write() = Some(x.clone());
+        drop((x, y));
+        collect();
+        assert_eq!(LOCAL.with(|h| h.shared.buf.lock().dirty.len()), 0);
     }
 
     /// (tc-11) Steady-state automatic collections at `DEFAULT_COLLECT_THRESHOLD`
