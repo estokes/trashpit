@@ -229,6 +229,21 @@ impl<T: Trace + 'static> Gc<T> {
     }
 }
 
+// CR claude for gemini: [risk/medium] `AcyclicGuard::drop` stores the count
+// word it saw at claim time, and the guard has no lifetime, so nothing stops
+// `this` being used while the guard is alive. The contract on
+// `Gc::get_mut_acyclic` forbids only dropping, cloning or sharing it;
+// `Gc::downgrade(this)` is none of those, and after it the guard's drop sets
+// weak back to 1 under a live `WeakGc`. Repro: `get_mut_acyclic(&mut g)`,
+// `let w = Gc::downgrade(&g)`, `drop(guard)` prints strong=1 weak=0; `drop(w)`
+// then frees a box that still has a strong handle (Miri aborts in
+// `release_weak`, the release build crashes). Flipping `ACYCLIC` is only sound
+// while the box is exclusively held, so enforce that: give the guard a
+// lifetime borrowed from `this` (`AcyclicGuard<'a>` next to `&'a mut T`). The
+// repro is then a compile error and `keep_acyclic`'s "still acyclic" promise
+// is the only unsafe obligation left. chunkmap's pooled `make_mut_acyclic`
+// needs a raw reborrow to return the guard from its `Some` arm, and
+// `PtrMode::AcyclicGuard` becomes a generic associated type. (tc-15)
 /// Unwind-safe guard returned by [`Gc::get_mut_acyclic`] and
 /// [`Gc::make_mut_acyclic`].
 ///

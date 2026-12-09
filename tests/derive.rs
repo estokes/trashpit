@@ -557,3 +557,105 @@ fn derived_cycles_collect_across_all_locks_enums_and_thin_gc() {
     collect();
     assert_eq!(enum_drops.load(Ordering::Relaxed), 4);
 }
+
+struct VisitCount(&'static AtomicUsize);
+
+unsafe impl Trace for VisitCount {
+    const MAY_CYCLE: bool = true;
+
+    fn is_acyclic(&self) -> bool {
+        false
+    }
+
+    fn trace(&self, _v: &mut trashpit::Visitor<'_>) -> trashpit::TraceResult {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+#[derive(Trace)]
+#[allow(dead_code)]
+struct CountedStruct {
+    first: VisitCount,
+    #[trace(ignore)]
+    ignored: VisitCount,
+    middle: VisitCount,
+    ring: GcMutex<Option<Gc<CountedStruct>>>,
+    last: VisitCount,
+}
+
+#[derive(Trace)]
+#[allow(dead_code)]
+enum CountedEnum {
+    Tuple(
+        VisitCount,
+        #[trace(ignore)] VisitCount,
+        VisitCount,
+        GcMutex<Option<Gc<CountedEnum>>>,
+        VisitCount,
+    ),
+    Named {
+        first: VisitCount,
+        #[trace(ignore)]
+        ignored: VisitCount,
+        middle: VisitCount,
+        ring: GcMutex<Option<Gc<CountedEnum>>>,
+        last: VisitCount,
+    },
+}
+
+// The collector may trace a box more than once, so the pin is on the fields
+// relative to each other: every traced field is visited, each as often as the
+// others, and an ignored one never.
+#[test]
+fn derived_trace_visits_each_field_equally_and_ignored_fields_never() {
+    static STRUCT: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+    static TUPLE: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+    static NAMED: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+
+    let s = Gc::new(CountedStruct {
+        first: VisitCount(&STRUCT[0]),
+        ignored: VisitCount(&STRUCT[1]),
+        middle: VisitCount(&STRUCT[2]),
+        ring: GcMutex::new(None),
+        last: VisitCount(&STRUCT[3]),
+    });
+    *s.ring.lock() = Some(s.clone());
+
+    let t = Gc::new(CountedEnum::Tuple(
+        VisitCount(&TUPLE[0]),
+        VisitCount(&TUPLE[1]),
+        VisitCount(&TUPLE[2]),
+        GcMutex::new(None),
+        VisitCount(&TUPLE[3]),
+    ));
+    if let CountedEnum::Tuple(_, _, _, ring, _) = &*t {
+        *ring.lock() = Some(t.clone());
+    }
+
+    let n = Gc::new(CountedEnum::Named {
+        first: VisitCount(&NAMED[0]),
+        ignored: VisitCount(&NAMED[1]),
+        middle: VisitCount(&NAMED[2]),
+        ring: GcMutex::new(None),
+        last: VisitCount(&NAMED[3]),
+    });
+    if let CountedEnum::Named { ring, .. } = &*n {
+        *ring.lock() = Some(n.clone());
+    }
+
+    let weak = (Gc::downgrade(&s), Gc::downgrade(&t), Gc::downgrade(&n));
+    drop((s, t, n));
+    collect();
+    assert!(weak.0.upgrade().is_none());
+    assert!(weak.1.upgrade().is_none());
+    assert!(weak.2.upgrade().is_none());
+
+    for (name, counts) in [("struct", &STRUCT), ("tuple", &TUPLE), ("named", &NAMED)] {
+        let [first, ignored, middle, last] =
+            [0, 1, 2, 3].map(|i| counts[i].load(Ordering::Relaxed));
+        assert!(first > 0, "{name}: no field was traced");
+        assert_eq!((middle, last), (first, first), "{name}: fields visited unequally");
+        assert_eq!(ignored, 0, "{name}: an ignored field was traced");
+    }
+}

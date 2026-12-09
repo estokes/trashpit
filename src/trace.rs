@@ -69,24 +69,6 @@ pub struct TraceAbort;
 /// Result returned by [`Trace::trace`].
 pub type TraceResult = Result<(), TraceAbort>;
 
-// XCR claude for gemini: [structure/medium] Every user type needs a hand-written
-// `unsafe impl Trace`, with `MAY_CYCLE` and `is_acyclic` defaulting to the slow
-// answer (a struct holding `Vec<Gc<T>>` is never acyclic unless it overrides
-// `is_acyclic`). The graphix-types and netidx-value ports mean dozens of these,
-// and a missed field is a silent leak. A `#[derive(Trace)]` that writes all
-// three from the fields, and fails on a field type that is not `Trace`, takes
-// the `unsafe` out of user code. Decide whether to write it before the ports.
-// (tc-12)
-// 2026-12-08 gemini: Eric ruled (2026-12-08): defer #[derive(Trace)] until
-// after the chunkmap and netidx-value ports.
-// 2026-12-08 gemini: Added trashpit-derive proc-macro crate (re-exported as
-// trashpit::Trace behind default feature `derive`). Generates const MAY_CYCLE,
-// is_acyclic, and trace from all non-ignored struct/enum fields with UFCS
-// hygiene, automatic direct self-recursion detection, smart generic bounds
-// (skipping ignored and PhantomData-only params), #[trace(ignore)] on
-// fields/variants, #[trace(cyclic)], #[trace(acyclic)], #[trace(bound =
-// "...")], and #[trace(crate = ...)], rejecting unions and non-Trace fields.
-// Pinned by tests/derive.rs and compile_fail/E0277 doctests in src/lib.rs.
 /// Types whose outgoing `Gc` references and cooperative locks can be traced by
 /// the cycle collector.
 ///
