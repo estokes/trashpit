@@ -93,6 +93,11 @@
 //! held across a `Gc`/`ThinGc` drop; release such locks before dropping `Gc`
 //! handles or disable automatic collection via [`set_collect_threshold`].
 //!
+//! A drop can also wait: when a collection is already running on another thread
+//! and the dropping thread's own garbage keeps piling up, the drop waits for
+//! that collection to finish. This keeps threads from making garbage faster
+//! than it is collected.
+//!
 //! # Feature flags
 //!
 //! - `derive` *(enabled by default)*: re-exports `#[derive(Trace)]` from

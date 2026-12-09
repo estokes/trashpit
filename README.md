@@ -170,6 +170,10 @@ and enums, failing to compile if any non-ignored field does not implement
   across a `Gc` drop if any reachable `Drop` might acquire that lock — drop
   `Gc` handles after releasing locks, or disable automatic collection with
   `trashpit::set_collect_threshold(usize::MAX)`.
+- **A drop can wait for a running collection**: when a collection is already
+  running on another thread and the dropping thread's own garbage keeps piling
+  up, the drop waits for that collection to finish. This keeps threads from
+  making garbage faster than it is collected.
 - **No weak pointers**: like `triomphe::Arc`, `trashpit` omits user weak
   handles; the 48-bit strong counter aborts only at `2^47` (~140 trillion
   handles).

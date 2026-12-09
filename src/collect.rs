@@ -410,7 +410,7 @@ fn record_missed_auto_collect() {
     }
     let _ = LOCAL.try_with(|h| {
         let mut buf = h.shared.buf.lock();
-        if h.shared.needs_drain.load(Ordering::Relaxed) && buf.dirty.len() >= base {
+        if buf.dirty.len() >= base {
             buf.missed_collects = buf.missed_collects.saturating_add(1);
         }
     });
@@ -439,9 +439,7 @@ pub(crate) fn mark_dirty_and_maybe_collect(
                 if base != usize::MAX && buf.drops >= base {
                     let delta = buf.drops;
                     buf.drops = 0;
-                    if !buf.dirty.is_empty() {
-                        handle.shared.needs_drain.store(true, Ordering::Relaxed);
-                    }
+                    handle.shared.needs_drain.store(true, Ordering::Relaxed);
                     let total = AUTO_DROPS
                         .fetch_add(delta, Ordering::Relaxed)
                         .saturating_add(delta);
@@ -717,39 +715,6 @@ fn collect_inner(mode: CollectMode) {
     let wait_before: Option<u64>;
 
     {
-        // XCR claude for eric: [bug/high] Automatic collection has no back-pressure,
-        // so garbage grows without bound once two or more threads make it faster
-        // than one thread can collect it. A thread that is due a collection and
-        // finds `COLLECTING` taken returns here and keeps running; nothing slows
-        // it down, and each collection is longer than the one before. Measured
-        // with two threads making self-cycles flat out for 4 s on katana: 12M and
-        // 24M cycles waiting at the end, and no cycle of one thread collected for
-        // 2.5-3.3 s. One thread alone stays at 8,192 waiting. With the blocking
-        // lock that tc-05 replaced (d613fa8, ryouko), two and eight threads each
-        // stayed at 8,192, at 4.6-5.5M cycles/s in total against 10-14M now.
-        // `needs_drain` and `MAX_SKIP_EPOCHS` do not change this: they decide
-        // whose buffer a collection drains, not whether the other threads wait. A
-        // change that worked in a scratch copy: count in `LocalBuffer` the
-        // collections this thread was due and lost since its buffer was last
-        // drained, and on the second in a row take `COLLECTING.lock()` instead of
-        // returning (never on the thread that holds it). That kept two and eight
-        // hot threads under 40k waiting cycles each with no stall over 50 ms, and
-        // the suite passes. The limit trades a bounded wait inside `drop` against
-        // memory. probe: `cargo test --release --test review_probes -- --ignored`
-        // (`garbage_from_two_busy_threads_stays_bounded`) fails with 17-18M cycles
-        // waiting after 2 s on ryouko, and passes with that change. (tc-17)
-        // 2026-12-09 gemini: Added bounded back-pressure to automatic collection in
-        // src/collect.rs: LocalBuffer::missed_collects counts consecutive failed
-        // try_lock() attempts while dirty.len() >= base (reset when drained),
-        // escalating to COLLECTING.lock() on the second miss (guarded by
-        // IN_COLLECT, and bailing out immediately if another thread already drained
-        // the buffer while waiting so multiple waiters do not form a convoy), and
-        // AUTO_DROPS is cleared right after draining so large live-graph
-        // AUTO_BUDGETs stay respected during Phase 1. Regression coverage:
-        // collect::test_hooks::auto_collect_back_pressure_bounds_and_avoids_convoy
-        // (also verified under Miri) and
-        // review_probes::garbage_from_two_busy_threads_stays_bounded (--release
-        // --ignored).
         let mut collecting_guard = match mode {
             CollectMode::Manual => COLLECTING.lock(),
             #[cfg(not(loom))]
@@ -1146,6 +1111,7 @@ mod test_hooks {
     use std::{
         sync::{Mutex as StdMutex, MutexGuard as StdMutexGuard, PoisonError, mpsc},
         thread,
+        time::Duration,
     };
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1155,6 +1121,10 @@ mod test_hooks {
     }
 
     type Hook = Box<dyn FnMut(CollectPoint)>;
+
+    /// How long a test waits for a worker that should not be blocked.
+    #[cfg(not(loom))]
+    const PATIENCE: Duration = Duration::from_secs(30);
 
     std::thread_local! {
         static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
@@ -1497,7 +1467,10 @@ mod test_hooks {
         {
             let _busy = COLLECTING.lock();
             step_tx.send(8).unwrap();
-            ack_rx.recv().unwrap();
+            assert!(
+                ack_rx.recv_timeout(PATIENCE).is_ok(),
+                "worker blocked on its first missed collection"
+            );
         }
         collect_inner(CollectMode::Auto { block: false });
         assert_eq!(
@@ -1605,8 +1578,14 @@ mod test_hooks {
             let _busy = COLLECTING.lock();
             w1_tx.send(Work::Cycles(8)).unwrap();
             w2_tx.send(Work::Cycles(8)).unwrap();
-            w1_ack.recv().unwrap();
-            w2_ack.recv().unwrap();
+            assert!(
+                w1_ack.recv_timeout(PATIENCE).is_ok(),
+                "w1 blocked on its first miss"
+            );
+            assert!(
+                w2_ack.recv_timeout(PATIENCE).is_ok(),
+                "w2 blocked on its first miss"
+            );
             assert_eq!(w1_buf.buf.lock().missed_collects, 1);
             assert_eq!(w2_buf.buf.lock().missed_collects, 1);
 
@@ -1632,8 +1611,15 @@ mod test_hooks {
         assert_eq!(
             COLLECT_EPOCH.load(Ordering::SeqCst),
             epoch_before + 1,
-            "second blocked waiter ran a redundant collection pass"
+            "the first waiter to wake did not collect for both"
         );
+        for buf in [&w1_buf, &w2_buf] {
+            assert_eq!(
+                buf.last_drain_epoch.load(Ordering::SeqCst),
+                epoch_before,
+                "a waiter whose buffer was already drained collected again"
+            );
+        }
         assert_eq!(w1_buf.buf.lock().missed_collects, 0);
         assert_eq!(w2_buf.buf.lock().missed_collects, 0);
 
@@ -1679,7 +1665,10 @@ mod test_hooks {
             move |pt| {
                 if pt == CollectPoint::AfterDfsNode(0) {
                     tx_hook.send(Work::Cycles(8 * 3)).unwrap();
-                    w1_ack.recv().unwrap();
+                    assert!(
+                        w1_ack.recv_timeout(PATIENCE).is_ok(),
+                        "w1 blocked while under the budget"
+                    );
                     assert_eq!(buf_hook.buf.lock().missed_collects, 0);
                     fired_hook.store(true, Ordering::SeqCst);
                 }
@@ -1688,6 +1677,27 @@ mod test_hooks {
         );
         assert!(fired.load(Ordering::SeqCst));
         assert_eq!(AUTO_DROPS.load(Ordering::Relaxed), 24);
+
+        // 4. A collection that falls due on the collecting thread while it holds
+        // `COLLECTING` neither runs nor counts as a missed collection.
+        let own_buf = LOCAL.with(|h| h.shared.clone());
+        drop(ring[0].clone());
+        let fired = StdArc::new(AtomicBool::new(false));
+        let (fired_hook, drops_hook) = (fired.clone(), w2_drops.clone());
+        with_hook(
+            move |pt| {
+                if pt == CollectPoint::AfterDfsNode(0) {
+                    let due = AUTO_BUDGET.load(Ordering::Relaxed).next_multiple_of(8);
+                    for _ in 0..due {
+                        make_cycle(&drops_hook);
+                    }
+                    fired_hook.store(true, Ordering::SeqCst);
+                }
+            },
+            || collect_inner(CollectMode::Auto { block: false }),
+        );
+        assert!(fired.load(Ordering::SeqCst));
+        assert_eq!(own_buf.buf.lock().missed_collects, 0);
         drop(ring);
 
         drop(w1_tx);

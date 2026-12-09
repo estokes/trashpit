@@ -1,5 +1,7 @@
-//! Probes for open review findings. Each is ignored and names its CR; run them
-//! with `cargo test --release --test review_probes -- --ignored`.
+//! Checks that threads making garbage flat out cannot outrun the collector.
+//!
+//! The test counts every node created and dropped in the process and needs
+//! automatic collection left at its default, so it has a binary to itself.
 #![cfg(not(loom))]
 
 use std::{
@@ -35,7 +37,7 @@ fn make_self_cycle() {
 }
 
 #[test]
-#[ignore = "tc-17: fails until automatic collection has back-pressure"]
+#[cfg_attr(miri, ignore)]
 fn garbage_from_two_busy_threads_stays_bounded() {
     const MOST_WAITING: usize = 64 * 8192;
     let stop = AtomicBool::new(false);
