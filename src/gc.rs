@@ -224,31 +224,16 @@ impl<T: Trace + 'static> Gc<T> {
     }
 }
 
-// XCR claude for gemini: [risk/medium] `AcyclicGuard::drop` stores the count
-// word it saw at claim time, and the guard has no lifetime, so nothing stops
-// `this` being used while the guard is alive. The contract on
-// `Gc::get_mut_acyclic` forbids only dropping, cloning or sharing it;
-// `Gc::downgrade(this)` is none of those, and after it the guard's drop sets
-// weak back to 1 under a live `WeakGc`. Repro: `get_mut_acyclic(&mut g)`,
-// `let w = Gc::downgrade(&g)`, `drop(guard)` prints strong=1 weak=0; `drop(w)`
-// then frees a box that still has a strong handle (Miri aborts in
-// `release_weak`, the release build crashes). Flipping `ACYCLIC` is only sound
-// while the box is exclusively held, so enforce that: give the guard a
-// lifetime borrowed from `this` (`AcyclicGuard<'a>` next to `&'a mut T`). The
-// repro is then a compile error and `keep_acyclic`'s "still acyclic" promise
-// is the only unsafe obligation left. chunkmap's pooled `make_mut_acyclic`
-// needs a raw reborrow to return the guard from its `Some` arm, and
-// `PtrMode::AcyclicGuard` becomes a generic associated type. (tc-15)
-// 2026-12-08 gemini: Added exclusive lifetime 'a to AcyclicGuard<'a>, made
-// Gc::{get,make}_mut_acyclic safe and AcyclicGuard::keep_acyclic unsafe, and
-// pinned the downgrade-while-live repro as an E0502 compile_fail doctest in
-// src/lib.rs (guard_compile_fail_tests).
 /// Unwind-safe guard returned by [`Gc::get_mut_acyclic`] and
 /// [`Gc::make_mut_acyclic`].
 ///
 /// Borrows the `Gc` exclusively for `'a` and clears the allocation's dynamic
 /// `ACYCLIC` flag on drop (including during a panic unwind) unless disarmed
 /// via [`keep_acyclic`](Self::keep_acyclic).
+///
+/// Leaking the guard (`mem::forget`) keeps the flag, as `keep_acyclic` does. A
+/// flag kept on a value that can reach a cooperative lock leaks any cycle
+/// through the allocation; it is memory-safe.
 pub struct AcyclicGuard<'a> {
     header: Option<NonNull<GcHeader>>,
     cur: u64,

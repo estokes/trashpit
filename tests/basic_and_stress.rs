@@ -1057,3 +1057,28 @@ fn with_mut_acyclic_preserves_and_clears_on_cyclic_or_panic() {
     collect();
     assert!(weak2.upgrade().is_none());
 }
+
+// Safe code can keep the flag on a value that reaches a lock by leaking the
+// guard. The collector must then leave that box alone: a cycle through it is
+// not collected, and it is freed normally once the cycle is broken by hand.
+#[test]
+fn leaked_acyclic_guard_keeps_the_flag_and_only_leaks() {
+    let cell = Gc::new(GcRwLock::new(None));
+    let mut g = Gc::new(DynVal::Int(1));
+    {
+        let (v, guard) = Gc::get_mut_acyclic(&mut g).unwrap();
+        *v = DynVal::Cell(cell.clone());
+        mem::forget(guard);
+    }
+    assert!(Gc::is_acyclic(&g));
+    *cell.write() = Some(DynVal::Pair(g.clone(), g.clone()));
+    let (weak, weak_cell) = (Gc::downgrade(&g), Gc::downgrade(&cell));
+    drop((g, cell));
+    collect();
+    let cell = weak_cell.upgrade().expect("a cycle through a flagged box was collected");
+    *cell.write() = None;
+    drop(cell);
+    collect();
+    assert!(weak.upgrade().is_none());
+    assert!(weak_cell.upgrade().is_none());
+}

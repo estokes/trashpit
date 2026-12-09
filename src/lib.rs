@@ -140,5 +140,17 @@ mod guard_compile_fail_tests {
     /// let _w = Gc::downgrade(&g);
     /// drop(guard);
     /// ```
+    ///
+    /// Stable rustdoc does not check the error code, so the same code without
+    /// the `downgrade` must compile:
+    ///
+    /// ```
+    /// use trashpit::Gc;
+    ///
+    /// let mut g = Gc::new(1u64);
+    /// let (v, guard) = Gc::get_mut_acyclic(&mut g).unwrap();
+    /// *v = 2;
+    /// drop(guard);
+    /// ```
     struct _GuardCompileFailDoctests;
 }
