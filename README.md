@@ -20,10 +20,12 @@ cycles across arbitrary `Mutex`/`RefCell` types where the collector cannot
 observe edge writes or break cycles cleanly.
 
 `trashpit` makes one deliberate constraint: **all interior mutability over
-`Gc`/`ThinGc` must live inside `trashpit`'s cooperative locks (`GcMutex`,
-`GcRwLock`, `GcOnceLock`).** `Trace` is intentionally not implemented for
-`std::sync::{Mutex, RwLock, OnceLock}`, `parking_lot`, `Cell`, `RefCell`,
-`Arc`, or `Rc`, and there is no `Gc::new_cyclic`.
+`Gc`/`ThinGc` inside `Trace` types must live in `trashpit`'s cooperative locks
+(`GcMutex`, `GcRwLock`, `GcOnceLock`).** `Trace` is intentionally not
+implemented for `std::sync::{Mutex, RwLock, OnceLock}`, `parking_lot`, `Cell`,
+`RefCell`, `Arc`, or `Rc`, and there is no `Gc::new_cyclic`. (Holding a `Gc<T>`
+inside a `std::sync::Mutex` or `Arc` outside the GC graph is fine — it just
+acts as an external root.)
 
 Because every cycle in safe Rust must pass through at least one cooperative
 lock, `trashpit` gets speed and safety guarantees that generic collectors
