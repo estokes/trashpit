@@ -47,7 +47,10 @@ cannot:
   non-blocking `try_lock`/`try_write` on user locks — mutators never pause and
   cannot deadlock the collector.
 - **Compile-time enforcement**: `#[derive(Trace)]` rejects uncooperative locks
-  and `Arc`/`Rc` at compile time rather than silently leaking or racing.
+  and `Arc`/`Rc` inside `Trace` types at compile time rather than silently
+  leaking or racing. Non-cyclic fields (e.g. `std::sync::Mutex<Stats>` or
+  `Arc<Config>`) can explicitly opt out with `#[trace(ignore)]`, which remains
+  memory-safe even if misused (at worst leaking a cycle, never UB).
 
 See [`DESIGN.md`](DESIGN.md) for the full design rationale, comparison table,
 bit layout, and concurrency protocol.
