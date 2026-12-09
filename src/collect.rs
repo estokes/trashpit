@@ -11,7 +11,7 @@ use crate::{
 #[cfg(not(loom))]
 use ahash::AHashMap;
 #[cfg(not(loom))]
-use std::sync::{Arc as StdArc, Weak as StdWeak};
+use std::sync::{Arc as StdArc, Weak as StdWeak, atomic::AtomicBool};
 use std::{any::Any, cell::Cell, mem, process::abort, ptr::NonNull};
 
 type Queue = Vec<(BoxId, &'static BoxVTable)>;
@@ -264,8 +264,13 @@ impl LocalBuffer {
 }
 
 #[cfg(not(loom))]
+const MAX_SKIP_EPOCHS: u64 = 4;
+
+#[cfg(not(loom))]
 struct SharedLocalBuffer {
     last_push_epoch: AtomicU64,
+    last_drain_epoch: AtomicU64,
+    needs_drain: AtomicBool,
     buf: Mutex<LocalBuffer>,
 }
 
@@ -277,8 +282,11 @@ struct ThreadLocalHandle {
 #[cfg(not(loom))]
 impl ThreadLocalHandle {
     fn new() -> Self {
+        let epoch = current_epoch();
         let shared = StdArc::new(SharedLocalBuffer {
-            last_push_epoch: AtomicU64::new(current_epoch()),
+            last_push_epoch: AtomicU64::new(epoch),
+            last_drain_epoch: AtomicU64::new(epoch),
+            needs_drain: AtomicBool::new(false),
             buf: Mutex::new(LocalBuffer::new()),
         });
         let mut all = ALL_BUFFERS.lock();
@@ -364,13 +372,19 @@ fn drain_local_buffers(out: &mut Queue, auto: bool) {
         if auto {
             let is_self = self_ptr.is_some_and(|p| p == StdArc::as_ptr(&shared));
             if !is_self
+                && !shared.needs_drain.load(Ordering::Relaxed)
                 && shared.last_push_epoch.load(Ordering::Relaxed).saturating_add(1)
                     >= cur_epoch
+                && cur_epoch
+                    .saturating_sub(shared.last_drain_epoch.load(Ordering::Relaxed))
+                    < MAX_SKIP_EPOCHS
             {
                 return true;
             }
         }
         let mut buf = shared.buf.lock();
+        shared.needs_drain.store(false, Ordering::Relaxed);
+        shared.last_drain_epoch.store(cur_epoch, Ordering::Relaxed);
         buf.drops = 0;
         buf.dead_shells = 0;
         if !buf.dirty.is_empty() {
@@ -407,6 +421,7 @@ pub(crate) fn mark_dirty_and_maybe_collect(
                 if base != usize::MAX && buf.drops >= base {
                     let delta = buf.drops;
                     buf.drops = 0;
+                    handle.shared.needs_drain.store(true, Ordering::Relaxed);
                     let total = AUTO_DROPS
                         .fetch_add(delta, Ordering::Relaxed)
                         .saturating_add(delta);
@@ -1303,6 +1318,92 @@ mod test_hooks {
         assert!(shrunk.2 >= MIN_SCRATCH_CAP);
 
         set_collect_threshold(DEFAULT_COLLECT_THRESHOLD);
+    }
+
+    #[cfg(not(loom))]
+    #[test]
+    fn auto_collect_does_not_starve_active_foreign_buffers() {
+        let _serial = serialize_hook_tests();
+        set_collect_threshold(usize::MAX);
+        collect();
+
+        struct CountedCycle {
+            next: GcRwLock<Option<Gc<CountedCycle>>>,
+            drops: StdArc<AtomicUsize>,
+        }
+        impl Drop for CountedCycle {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        unsafe impl Trace for CountedCycle {
+            fn trace(&self, v: &mut Visitor<'_>) -> TraceResult {
+                self.next.trace(v)
+            }
+        }
+
+        let make_cycle = |drops: &StdArc<AtomicUsize>| {
+            let n =
+                Gc::new(CountedCycle { next: GcRwLock::new(None), drops: drops.clone() });
+            *n.next.write() = Some(n.clone());
+        };
+
+        // 1. Steady-trickle foreign thread stamping `last_push_epoch = cur_epoch`
+        // before every auto-collection is still drained within `MAX_SKIP_EPOCHS`.
+        let b_drops = StdArc::new(AtomicUsize::new(0));
+        let a_drops = StdArc::new(AtomicUsize::new(0));
+        let (step_tx, step_rx) = mpsc::channel::<usize>();
+        let (ack_tx, ack_rx) = mpsc::channel::<()>();
+
+        let worker = {
+            let b_drops = b_drops.clone();
+            thread::spawn(move || {
+                while let Ok(count) = step_rx.recv() {
+                    for _ in 0..count {
+                        make_cycle(&b_drops);
+                    }
+                    ack_tx.send(()).unwrap();
+                }
+            })
+        };
+
+        // Rounds 0..MAX_SKIP_EPOCHS advance `COLLECT_EPOCH` while `worker` stamps
+        // `last_push_epoch = cur_epoch` before each auto-collect; by round
+        // `MAX_SKIP_EPOCHS` (once `cur_epoch - last_drain_epoch >= MAX_SKIP_EPOCHS`),
+        // `drain_local_buffers` must drain `worker`.
+        for _ in 0..=MAX_SKIP_EPOCHS {
+            step_tx.send(1).unwrap();
+            ack_rx.recv().unwrap();
+            make_cycle(&a_drops);
+            collect_inner(true);
+        }
+        assert_eq!(
+            b_drops.load(Ordering::SeqCst),
+            (MAX_SKIP_EPOCHS + 1) as usize,
+            "active trickle foreign buffer was starved past MAX_SKIP_EPOCHS"
+        );
+
+        // 2. Hot foreign thread that fills a threshold batch while `COLLECTING`
+        // is busy (so its own `try_lock()` fails) sets `needs_drain` and is
+        // drained on the very next auto-collection in the same epoch.
+        b_drops.store(0, Ordering::SeqCst);
+        set_collect_threshold(8);
+        {
+            let _busy = COLLECTING.lock();
+            step_tx.send(8).unwrap();
+            ack_rx.recv().unwrap();
+        }
+        collect_inner(true);
+        assert_eq!(
+            b_drops.load(Ordering::SeqCst),
+            8,
+            "saturated foreign buffer with needs_drain was not drained"
+        );
+
+        drop(step_tx);
+        worker.join().unwrap();
+        set_collect_threshold(DEFAULT_COLLECT_THRESHOLD);
+        collect();
     }
 
     #[cfg(loom)]
