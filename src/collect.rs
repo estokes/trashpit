@@ -240,12 +240,13 @@ struct LocalBuffer {
     dirty: Queue,
     drops: usize,
     dead_shells: usize,
+    missed_collects: u8,
 }
 
 #[cfg(not(loom))]
 impl LocalBuffer {
     fn new() -> Self {
-        Self { dirty: Vec::new(), drops: 0, dead_shells: 0 }
+        Self { dirty: Vec::new(), drops: 0, dead_shells: 0, missed_collects: 0 }
     }
 
     fn compact_dead_shells(&mut self) {
@@ -318,6 +319,7 @@ impl Drop for ThreadLocalHandle {
 std::thread_local! {
     static LOCAL: ThreadLocalHandle = ThreadLocalHandle::new();
     static IN_PHASE3: Cell<bool> = const { Cell::new(false) };
+    static IN_COLLECT: Cell<bool> = const { Cell::new(false) };
 }
 
 #[cfg(loom)]
@@ -387,6 +389,7 @@ fn drain_local_buffers(out: &mut Queue, auto: bool) {
         shared.last_drain_epoch.store(cur_epoch, Ordering::Relaxed);
         buf.drops = 0;
         buf.dead_shells = 0;
+        buf.missed_collects = 0;
         if !buf.dirty.is_empty() {
             let used = buf.dirty.len();
             out.append(&mut buf.dirty);
@@ -396,6 +399,20 @@ fn drain_local_buffers(out: &mut Queue, auto: bool) {
             }
         }
         true
+    });
+}
+
+#[cfg(not(loom))]
+fn record_missed_auto_collect() {
+    let base = COLLECT_THRESHOLD.load(Ordering::Relaxed);
+    if base == usize::MAX {
+        return;
+    }
+    let _ = LOCAL.try_with(|h| {
+        let mut buf = h.shared.buf.lock();
+        if h.shared.needs_drain.load(Ordering::Relaxed) && buf.dirty.len() >= base {
+            buf.missed_collects = buf.missed_collects.saturating_add(1);
+        }
     });
 }
 
@@ -411,6 +428,7 @@ pub(crate) fn mark_dirty_and_maybe_collect(
     #[cfg(not(loom))]
     {
         let mut should_collect = false;
+        let mut block_on_collect = false;
         let queued = LOCAL
             .try_with(|handle| {
                 handle.shared.last_push_epoch.store(current_epoch(), Ordering::Relaxed);
@@ -421,13 +439,18 @@ pub(crate) fn mark_dirty_and_maybe_collect(
                 if base != usize::MAX && buf.drops >= base {
                     let delta = buf.drops;
                     buf.drops = 0;
-                    handle.shared.needs_drain.store(true, Ordering::Relaxed);
+                    if !buf.dirty.is_empty() {
+                        handle.shared.needs_drain.store(true, Ordering::Relaxed);
+                    }
                     let total = AUTO_DROPS
                         .fetch_add(delta, Ordering::Relaxed)
                         .saturating_add(delta);
                     let budget = AUTO_BUDGET.load(Ordering::Relaxed);
                     if total >= budget {
                         should_collect = true;
+                        if buf.dirty.len() >= base && buf.missed_collects > 0 {
+                            block_on_collect = true;
+                        }
                     }
                 }
             })
@@ -436,7 +459,7 @@ pub(crate) fn mark_dirty_and_maybe_collect(
             GLOBAL_QUEUE.lock().push((id, vtable));
         }
         if should_collect {
-            collect_inner(true);
+            collect_inner(CollectMode::Auto { block: block_on_collect });
         }
     }
     #[cfg(loom)]
@@ -662,6 +685,15 @@ impl Drop for Phase3Guard {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CollectMode {
+    Manual,
+    #[cfg(not(loom))]
+    Auto {
+        block: bool,
+    },
+}
+
 /// Run a cycle collection pass over candidates dropped on all live threads and
 /// any candidates already delivered to the global queue.
 ///
@@ -674,10 +706,10 @@ impl Drop for Phase3Guard {
 /// across a cyclic `Gc::drop` when automatic collection is enabled) that a
 /// reachable `Drop` implementation might acquire.
 pub fn collect() {
-    collect_inner(false);
+    collect_inner(CollectMode::Manual);
 }
 
-fn collect_inner(auto: bool) {
+fn collect_inner(mode: CollectMode) {
     let mut taken_values: Vec<Box<dyn Any>>;
     let mut deferred_value_drops: Queue;
     let was_in_phase3 = IN_PHASE3.with(Cell::get);
@@ -685,7 +717,7 @@ fn collect_inner(auto: bool) {
     let wait_before: Option<u64>;
 
     {
-        // CR claude for eric: [bug/high] Automatic collection has no back-pressure,
+        // XCR claude for eric: [bug/high] Automatic collection has no back-pressure,
         // so garbage grows without bound once two or more threads make it faster
         // than one thread can collect it. A thread that is due a collection and
         // finds `COLLECTING` taken returns here and keeps running; nothing slows
@@ -706,19 +738,50 @@ fn collect_inner(auto: bool) {
         // memory. probe: `cargo test --release --test review_probes -- --ignored`
         // (`garbage_from_two_busy_threads_stays_bounded`) fails with 17-18M cycles
         // waiting after 2 s on ryouko, and passes with that change. (tc-17)
-        let mut collecting_guard = if auto {
-            let Some(g) = COLLECTING.try_lock() else {
-                return;
-            };
-            g
-        } else {
-            COLLECTING.lock()
+        // 2026-12-09 gemini: Added bounded back-pressure to automatic collection in
+        // src/collect.rs: LocalBuffer::missed_collects counts consecutive failed
+        // try_lock() attempts while dirty.len() >= base (reset when drained),
+        // escalating to COLLECTING.lock() on the second miss (guarded by
+        // IN_COLLECT, and bailing out immediately if another thread already drained
+        // the buffer while waiting so multiple waiters do not form a convoy), and
+        // AUTO_DROPS is cleared right after draining so large live-graph
+        // AUTO_BUDGETs stay respected during Phase 1. Regression coverage:
+        // collect::test_hooks::auto_collect_back_pressure_bounds_and_avoids_convoy
+        // (also verified under Miri) and
+        // review_probes::garbage_from_two_busy_threads_stays_bounded (--release
+        // --ignored).
+        let mut collecting_guard = match mode {
+            CollectMode::Manual => COLLECTING.lock(),
+            #[cfg(not(loom))]
+            CollectMode::Auto { block } => {
+                if IN_COLLECT.with(Cell::get) {
+                    return;
+                }
+                if block {
+                    let g = COLLECTING.lock();
+                    if !LOCAL
+                        .try_with(|h| h.shared.needs_drain.load(Ordering::Relaxed))
+                        .unwrap_or(false)
+                    {
+                        return;
+                    }
+                    g
+                } else {
+                    let Some(g) = COLLECTING.try_lock() else {
+                        record_missed_auto_collect();
+                        return;
+                    };
+                    g
+                }
+            }
         };
 
         // Any panic inside `Trace::trace` while `COLLECTING` is held would leave
         // `DFS_PIN`, `DYING`, and internal pins in an unrecoverable state (see
         // `Trace` safety contract), so abort cleanly on unwind until Phase 1b finishes.
         let abort_guard = AbortOnPanic;
+        #[cfg(not(loom))]
+        IN_COLLECT.with(|f| f.set(true));
 
         let scratch = collecting_guard.get_or_insert_with(Scratch::new);
         taken_values = scratch.taken_values.take();
@@ -728,13 +791,15 @@ fn collect_inner(auto: bool) {
         let mut requeued_used = 0usize;
 
         #[cfg(not(loom))]
-        drain_local_buffers(&mut scratch.to_collect, auto);
+        drain_local_buffers(&mut scratch.to_collect, mode != CollectMode::Manual);
         {
             let mut global = GLOBAL_QUEUE.lock();
             if !global.is_empty() {
                 scratch.to_collect.append(&mut *global);
             }
         }
+        #[cfg(not(loom))]
+        AUTO_DROPS.store(0, Ordering::Relaxed);
 
         if !scratch.to_collect.is_empty() {
             to_collect_used = scratch.to_collect.len();
@@ -928,7 +993,6 @@ fn collect_inner(auto: bool) {
 
                 #[cfg(not(loom))]
                 {
-                    AUTO_DROPS.store(0, Ordering::Relaxed);
                     let base = COLLECT_THRESHOLD.load(Ordering::Relaxed);
                     let next = if base == usize::MAX {
                         usize::MAX
@@ -937,18 +1001,16 @@ fn collect_inner(auto: bool) {
                     };
                     AUTO_BUDGET.store(next, Ordering::Relaxed);
                 }
-            } else {
-                #[cfg(not(loom))]
-                AUTO_DROPS.store(0, Ordering::Relaxed);
             }
         }
 
         scratch.finish_pass(to_collect_used, requeued_used);
 
         let has_phase3 = !taken_values.is_empty() || !deferred_value_drops.is_empty();
-        if has_phase3 || (!auto && !was_in_phase3) {
+        let is_manual = mode == CollectMode::Manual;
+        if has_phase3 || (is_manual && !was_in_phase3) {
             let mut st = PHASE3_STATE.lock();
-            wait_before = if !auto && !was_in_phase3 && !st.in_flight.is_empty() {
+            wait_before = if is_manual && !was_in_phase3 && !st.in_flight.is_empty() {
                 Some(st.next_gen)
             } else {
                 None
@@ -966,6 +1028,8 @@ fn collect_inner(auto: bool) {
             wait_before = None;
         }
 
+        #[cfg(not(loom))]
+        IN_COLLECT.with(|f| f.set(false));
         mem::forget(abort_guard);
         // Phase 2: `collecting_guard` drops here!
     }
@@ -1397,7 +1461,7 @@ mod test_hooks {
             step_tx.send(1).unwrap();
             ack_rx.recv().unwrap();
             make_cycle(&a_drops);
-            collect_inner(true);
+            collect_inner(CollectMode::Auto { block: false });
             b_drops.load(Ordering::SeqCst)
         };
         for round in 0..MAX_SKIP_EPOCHS {
@@ -1435,7 +1499,7 @@ mod test_hooks {
             step_tx.send(8).unwrap();
             ack_rx.recv().unwrap();
         }
-        collect_inner(true);
+        collect_inner(CollectMode::Auto { block: false });
         assert_eq!(
             b_drops.load(Ordering::SeqCst),
             8,
@@ -1448,7 +1512,7 @@ mod test_hooks {
         // collection drains it without waiting for `MAX_SKIP_EPOCHS`.
         let idle_round = || {
             make_cycle(&a_drops);
-            collect_inner(true);
+            collect_inner(CollectMode::Auto { block: false });
             b_drops.load(Ordering::SeqCst)
         };
         assert_eq!(idle_round(), 8, "a buffer pushed to last epoch counts as active");
@@ -1456,6 +1520,180 @@ mod test_hooks {
 
         drop(step_tx);
         worker.join().unwrap();
+        set_collect_threshold(DEFAULT_COLLECT_THRESHOLD);
+        collect();
+    }
+
+    #[cfg(not(loom))]
+    #[test]
+    fn auto_collect_back_pressure_bounds_and_avoids_convoy() {
+        let _serial = serialize_hook_tests();
+        set_collect_threshold(usize::MAX);
+        collect();
+
+        struct CountedCycle {
+            next: GcRwLock<Option<Gc<CountedCycle>>>,
+            drops: StdArc<AtomicUsize>,
+        }
+        impl Drop for CountedCycle {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        unsafe impl Trace for CountedCycle {
+            fn trace(&self, v: &mut Visitor<'_>) -> TraceResult {
+                self.next.trace(v)
+            }
+        }
+
+        enum Work {
+            Cycles(usize),
+            DeadShells(usize),
+        }
+
+        let make_cycle = |drops: &StdArc<AtomicUsize>| {
+            let n =
+                Gc::new(CountedCycle { next: GcRwLock::new(None), drops: drops.clone() });
+            *n.next.write() = Some(n.clone());
+        };
+        let make_dead_shell = |drops: &StdArc<AtomicUsize>| {
+            let n =
+                Gc::new(CountedCycle { next: GcRwLock::new(None), drops: drops.clone() });
+            let extra = n.clone();
+            drop(extra);
+            drop(n);
+        };
+
+        let spawn_worker = |drops: StdArc<AtomicUsize>| {
+            let (step_tx, step_rx) = mpsc::channel::<Work>();
+            let (ack_tx, ack_rx) = mpsc::channel::<()>();
+            let (buf_tx, buf_rx) = mpsc::channel::<StdArc<SharedLocalBuffer>>();
+            let handle = thread::spawn(move || {
+                buf_tx.send(LOCAL.with(|h| h.shared.clone())).unwrap();
+                while let Ok(work) = step_rx.recv() {
+                    match work {
+                        Work::Cycles(n) => {
+                            for _ in 0..n {
+                                make_cycle(&drops);
+                            }
+                        }
+                        Work::DeadShells(n) => {
+                            for _ in 0..n {
+                                make_dead_shell(&drops);
+                            }
+                        }
+                    }
+                    ack_tx.send(()).unwrap();
+                }
+            });
+            let shared = buf_rx.recv().unwrap();
+            (step_tx, ack_rx, shared, handle)
+        };
+
+        let w1_drops = StdArc::new(AtomicUsize::new(0));
+        let w2_drops = StdArc::new(AtomicUsize::new(0));
+        let (w1_tx, w1_ack, w1_buf, w1) = spawn_worker(w1_drops.clone());
+        let (w2_tx, w2_ack, w2_buf, w2) = spawn_worker(w2_drops.clone());
+
+        // 1. First missed auto-collect returns without blocking; second missed
+        // batch while dirty >= base blocks on `COLLECTING`. When multiple
+        // waiters are blocked, the first one to wake drains all of them and the
+        // remaining waiters bail out without running a redundant collection.
+        set_collect_threshold(8);
+        let epoch_before = COLLECT_EPOCH.load(Ordering::SeqCst);
+        {
+            let _busy = COLLECTING.lock();
+            w1_tx.send(Work::Cycles(8)).unwrap();
+            w2_tx.send(Work::Cycles(8)).unwrap();
+            w1_ack.recv().unwrap();
+            w2_ack.recv().unwrap();
+            assert_eq!(w1_buf.buf.lock().missed_collects, 1);
+            assert_eq!(w2_buf.buf.lock().missed_collects, 1);
+
+            w1_tx.send(Work::Cycles(8)).unwrap();
+            w2_tx.send(Work::Cycles(8)).unwrap();
+            let wait_queued = |shared: &StdArc<SharedLocalBuffer>| loop {
+                let g = shared.buf.lock();
+                if g.dirty.len() == 16 && g.drops == 0 {
+                    break;
+                }
+                drop(g);
+                thread::yield_now();
+            };
+            wait_queued(&w1_buf);
+            wait_queued(&w2_buf);
+            assert!(w1_ack.try_recv().is_err(), "w1 did not block on second miss");
+            assert!(w2_ack.try_recv().is_err(), "w2 did not block on second miss");
+        }
+        w1_ack.recv().unwrap();
+        w2_ack.recv().unwrap();
+        assert_eq!(w1_drops.load(Ordering::SeqCst), 16);
+        assert_eq!(w2_drops.load(Ordering::SeqCst), 16);
+        assert_eq!(
+            COLLECT_EPOCH.load(Ordering::SeqCst),
+            epoch_before + 1,
+            "second blocked waiter ran a redundant collection pass"
+        );
+        assert_eq!(w1_buf.buf.lock().missed_collects, 0);
+        assert_eq!(w2_buf.buf.lock().missed_collects, 0);
+
+        // 2. Non-cyclic shared drops compacted by `note_dead_dirty_shell` keep
+        // `buf.dirty.len() < base` and never escalate to blocking.
+        set_collect_threshold(520);
+        w1_drops.store(0, Ordering::SeqCst);
+        {
+            let _busy = COLLECTING.lock();
+            w1_tx.send(Work::DeadShells(520 * 3)).unwrap();
+            w1_ack.recv().unwrap();
+            assert_eq!(w1_buf.buf.lock().missed_collects, 0);
+        }
+        assert_eq!(w1_drops.load(Ordering::SeqCst), 520 * 3);
+
+        // 3. Adaptive `AUTO_BUDGET` stays respected during Phase 1: because
+        // `AUTO_DROPS` is cleared right after draining (not at the end of Phase
+        // 1b), drops below the live-graph budget neither escalate to blocking
+        // while `COLLECTING` is held nor get discarded when Phase 1 finishes.
+        set_collect_threshold(8);
+        let ring: Vec<Gc<CountedCycle>> = (0..40)
+            .map(|_| {
+                Gc::new(CountedCycle {
+                    next: GcRwLock::new(None),
+                    drops: w2_drops.clone(),
+                })
+            })
+            .collect();
+        for i in 0..ring.len() {
+            *ring[i].next.write() = Some(ring[(i + 1) % ring.len()].clone());
+        }
+        drop(ring[0].clone());
+        collect();
+        let budget = AUTO_BUDGET.load(Ordering::Relaxed);
+        assert!(budget >= 80);
+
+        drop(ring[0].clone());
+        AUTO_DROPS.store(budget, Ordering::Relaxed);
+        let fired = StdArc::new(AtomicBool::new(false));
+        let (tx_hook, fired_hook, buf_hook) =
+            (w1_tx.clone(), fired.clone(), w1_buf.clone());
+        with_hook(
+            move |pt| {
+                if pt == CollectPoint::AfterDfsNode(0) {
+                    tx_hook.send(Work::Cycles(8 * 3)).unwrap();
+                    w1_ack.recv().unwrap();
+                    assert_eq!(buf_hook.buf.lock().missed_collects, 0);
+                    fired_hook.store(true, Ordering::SeqCst);
+                }
+            },
+            || collect_inner(CollectMode::Auto { block: false }),
+        );
+        assert!(fired.load(Ordering::SeqCst));
+        assert_eq!(AUTO_DROPS.load(Ordering::Relaxed), 24);
+        drop(ring);
+
+        drop(w1_tx);
+        drop(w2_tx);
+        w1.join().unwrap();
+        w2.join().unwrap();
         set_collect_threshold(DEFAULT_COLLECT_THRESHOLD);
         collect();
     }
