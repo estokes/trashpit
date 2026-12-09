@@ -582,6 +582,14 @@ struct CountedStruct {
     middle: VisitCount,
     ring: GcMutex<Option<Gc<CountedStruct>>>,
     last: VisitCount,
+    #[trace(ignore)]
+    drops: &'static AtomicUsize,
+}
+
+impl Drop for CountedStruct {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 #[derive(Trace)]
@@ -593,6 +601,7 @@ enum CountedEnum {
         VisitCount,
         GcMutex<Option<Gc<CountedEnum>>>,
         VisitCount,
+        #[trace(ignore)] &'static AtomicUsize,
     ),
     Named {
         first: VisitCount,
@@ -601,7 +610,18 @@ enum CountedEnum {
         middle: VisitCount,
         ring: GcMutex<Option<Gc<CountedEnum>>>,
         last: VisitCount,
+        #[trace(ignore)]
+        drops: &'static AtomicUsize,
     },
+}
+
+impl Drop for CountedEnum {
+    fn drop(&mut self) {
+        let drops = match self {
+            Self::Tuple(_, _, _, _, _, d) | Self::Named { drops: d, .. } => *d,
+        };
+        drops.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 // The collector may trace a box more than once, so the pin is on the fields
@@ -612,6 +632,7 @@ fn derived_trace_visits_each_field_equally_and_ignored_fields_never() {
     static STRUCT: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
     static TUPLE: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
     static NAMED: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
 
     let s = Gc::new(CountedStruct {
         first: VisitCount(&STRUCT[0]),
@@ -619,6 +640,7 @@ fn derived_trace_visits_each_field_equally_and_ignored_fields_never() {
         middle: VisitCount(&STRUCT[2]),
         ring: GcMutex::new(None),
         last: VisitCount(&STRUCT[3]),
+        drops: &DROPS,
     });
     *s.ring.lock() = Some(s.clone());
 
@@ -628,8 +650,9 @@ fn derived_trace_visits_each_field_equally_and_ignored_fields_never() {
         VisitCount(&TUPLE[2]),
         GcMutex::new(None),
         VisitCount(&TUPLE[3]),
+        &DROPS,
     ));
-    if let CountedEnum::Tuple(_, _, _, ring, _) = &*t {
+    if let CountedEnum::Tuple(_, _, _, ring, _, _) = &*t {
         *ring.lock() = Some(t.clone());
     }
 
@@ -639,17 +662,15 @@ fn derived_trace_visits_each_field_equally_and_ignored_fields_never() {
         middle: VisitCount(&NAMED[2]),
         ring: GcMutex::new(None),
         last: VisitCount(&NAMED[3]),
+        drops: &DROPS,
     });
     if let CountedEnum::Named { ring, .. } = &*n {
         *ring.lock() = Some(n.clone());
     }
 
-    let weak = (Gc::downgrade(&s), Gc::downgrade(&t), Gc::downgrade(&n));
     drop((s, t, n));
     collect();
-    assert!(weak.0.upgrade().is_none());
-    assert!(weak.1.upgrade().is_none());
-    assert!(weak.2.upgrade().is_none());
+    assert_eq!(DROPS.load(Ordering::Relaxed), 3);
 
     for (name, counts) in [("struct", &STRUCT), ("tuple", &TUPLE), ("named", &NAMED)] {
         let [first, ignored, middle, last] =

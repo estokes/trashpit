@@ -1,8 +1,8 @@
-//! Cycle-collected shared pointer [`Gc<T>`] and weak pointer [`WeakGc<T>`].
+//! Cycle-collected shared pointer [`Gc<T>`].
 
 use crate::{
     collect::{BoxVTable, Visitor},
-    header::{ACYCLIC, GcHeader, STRONG_ONE, WEAK_ONE, drop_strong, release_weak},
+    header::{ACYCLIC, GcHeader, PIN_ONE, STRONG_ONE, drop_strong},
     sync::Ordering as AtomicOrdering,
     trace::{Trace, TraceResult},
 };
@@ -24,7 +24,7 @@ struct GcBox<T> {
     header: GcHeader,
     // `UnsafeCell<MaybeUninit<T>>` preserves full read/write provenance for
     // `Gc::as_ptr` -> `*mut T` (e.g. `immutable-chunkmap` COW) and allows
-    // `value` to be dropped while `WeakGc` handles still read `header`.
+    // `value` to be dropped while internal collector/dirty pins still read `header`.
     value: UnsafeCell<MaybeUninit<T>>,
 }
 
@@ -56,8 +56,8 @@ impl<T: Trace + 'static> GcBox<T> {
 
 /// Thread-safe, 8-byte cycle-collecting reference-counted pointer.
 ///
-/// `Gc<T>` behaves like `Arc<T>`, except that reference cycles formed through
-/// `trashpit`'s cooperative locks ([`GcMutex`](crate::GcMutex),
+/// `Gc<T>` behaves like `triomphe::Arc<T>`, except that reference cycles formed
+/// through `trashpit`'s cooperative locks ([`GcMutex`](crate::GcMutex),
 /// [`GcRwLock`](crate::GcRwLock), [`GcOnceLock`](crate::GcOnceLock)) are
 /// reclaimed by the cycle collector instead of leaking.
 ///
@@ -82,26 +82,11 @@ pub struct Gc<T: Trace + 'static> {
     _marker: PhantomData<T>,
 }
 
-/// Non-owning weak handle to a [`Gc<T>`] allocation.
-///
-/// Created with [`Gc::downgrade`] and upgraded back to a strong [`Gc<T>`] via
-/// [`WeakGc::upgrade`]. Weak handles do not prevent an allocation or a cycle
-/// containing it from being collected; once the value is dropped or collected,
-/// [`upgrade`](Self::upgrade) returns `None`.
-pub struct WeakGc<T: Trace + 'static> {
-    ptr: NonNull<GcBox<T>>,
-    _marker: PhantomData<T>,
-}
-
 unsafe impl<T: Trace + Send + Sync + 'static> Send for Gc<T> {}
 unsafe impl<T: Trace + Send + Sync + 'static> Sync for Gc<T> {}
-unsafe impl<T: Trace + Send + Sync + 'static> Send for WeakGc<T> {}
-unsafe impl<T: Trace + Send + Sync + 'static> Sync for WeakGc<T> {}
 
 const _: () = assert!(size_of::<Gc<u64>>() == size_of::<usize>());
 const _: () = assert!(size_of::<Option<Gc<u64>>>() == size_of::<usize>());
-const _: () = assert!(size_of::<WeakGc<u64>>() == size_of::<usize>());
-const _: () = assert!(size_of::<Option<WeakGc<u64>>>() == size_of::<usize>());
 
 impl<T: Trace + 'static> Gc<T> {
     #[inline]
@@ -162,17 +147,6 @@ impl<T: Trace + 'static> Gc<T> {
         this.header().strong_count()
     }
 
-    /// Upper bound on the number of weak pointers to this allocation.
-    ///
-    /// In addition to user [`WeakGc`] handles, this count may include internal
-    /// dirty-buffer or cycle-collector pins (and during last-strong teardown
-    /// while `Drop` runs, the collective weak pin). Do not use this count for
-    /// synchronization.
-    #[inline(always)]
-    pub fn weak_count(this: &Self) -> usize {
-        this.header().weak_count()
-    }
-
     /// Return `true` if this allocation is statically or dynamically marked
     /// acyclic and therefore uses the lock-free drop fast path.
     #[inline(always)]
@@ -180,18 +154,9 @@ impl<T: Trace + 'static> Gc<T> {
         !T::MAY_CYCLE || this.header().is_acyclic()
     }
 
-    /// Create a new [`WeakGc`] pointing to this allocation.
-    ///
-    /// Aborts the process if the weak count reaches `2^23` (8,388,608).
-    #[inline]
-    pub fn downgrade(this: &Self) -> WeakGc<T> {
-        this.header().clone_weak();
-        WeakGc { ptr: this.ptr, _marker: PhantomData }
-    }
-
     /// Return the inner value if this is the sole strong handle and there are no
-    /// outstanding [`WeakGc`] handles or collector pins, clearing any recent
-    /// local dirty-buffer pin first. Otherwise returns `Err(this)`.
+    /// outstanding collector pins, clearing any recent local dirty-buffer pin
+    /// first. Otherwise returns `Err(this)`.
     #[inline]
     pub fn try_unwrap(this: Self) -> Result<T, Self> {
         if this.header().try_claim_unique(this.ptr.cast(), T::MAY_CYCLE).is_none() {
@@ -203,8 +168,8 @@ impl<T: Trace + 'static> Gc<T> {
         Ok(val)
     }
 
-    /// Return `&mut T` iff there are no other `Gc`, `WeakGc`, or collector references
-    /// to this allocation. Clears any recent local dirty-buffer pin first so
+    /// Return `&mut T` iff there are no other `Gc` or collector references to
+    /// this allocation. Clears any recent local dirty-buffer pin first so
     /// thread-local recycling succeeds. Conservatively clears `ACYCLIC`.
     #[inline]
     pub fn get_mut(this: &mut Self) -> Option<&mut T> {
@@ -248,7 +213,7 @@ impl<T: Trace + 'static> Gc<T> {
     /// without preemptively clearing the dynamic `ACYCLIC` flag.
     ///
     /// Both the `&mut T` and the [`AcyclicGuard`] borrow `this` exclusively, so
-    /// `this` cannot be cloned, downgraded, or dropped while the guard is live.
+    /// `this` cannot be cloned or dropped while the guard is live.
     /// Dropping the guard (including on panic unwind) clears `ACYCLIC`; call
     /// [`AcyclicGuard::keep_acyclic`] after mutating to preserve `ACYCLIC` with
     /// zero writes to the header.
@@ -318,7 +283,7 @@ impl Drop for AcyclicGuard<'_> {
 
 impl<T: Trace + Clone + Send + Sync + 'static> Gc<T> {
     /// Make a mutable reference into the given `Gc`, cloning the inner value
-    /// into a fresh allocation if there are other strong, weak, or collector
+    /// into a fresh allocation if there are other strong or collector
     /// references.
     ///
     /// Conservatively clears the dynamic `ACYCLIC` flag when `T::MAY_CYCLE` is
@@ -338,7 +303,7 @@ impl<T: Trace + Clone + Send + Sync + 'static> Gc<T> {
     fn clone_unique_acyclic(this: &mut Self) -> u64 {
         let acyclic = Self::is_acyclic(this);
         *this = Self::new_with_acyclic((**this).clone(), acyclic);
-        STRONG_ONE | WEAK_ONE | if acyclic { ACYCLIC } else { 0 }
+        STRONG_ONE | PIN_ONE | if acyclic { ACYCLIC } else { 0 }
     }
 
     /// Copy-on-write mutation like [`make_mut`](Self::make_mut), preserving
@@ -387,7 +352,8 @@ impl<T: Trace + 'static> Borrow<T> for Gc<T> {
 impl<T: Trace + 'static> Clone for Gc<T> {
     /// Clone this strong handle.
     ///
-    /// Aborts the process if the strong count reaches `2^29` (536,870,912).
+    /// Aborts the process if the strong count reaches `2^47`
+    /// (140,737,488,355,328).
     #[inline(always)]
     fn clone(&self) -> Self {
         self.header().clone_strong();
@@ -493,84 +459,3 @@ impl<T: Trace + Hash + 'static> Hash for Gc<T> {
         (**self).hash(state);
     }
 }
-
-// ---------------------------------------------------------------------------
-// WeakGc
-// ---------------------------------------------------------------------------
-
-impl<T: Trace + 'static> WeakGc<T> {
-    #[inline(always)]
-    fn header(&self) -> &GcHeader {
-        unsafe { &(*self.ptr.as_ptr()).header }
-    }
-
-    /// Attempt to upgrade to a strong [`Gc<T>`].
-    ///
-    /// Aborts the process if the strong count reaches `2^29` (536,870,912).
-    #[inline]
-    pub fn upgrade(&self) -> Option<Gc<T>> {
-        if self.header().upgrade_weak() {
-            Some(Gc { ptr: self.ptr, _marker: PhantomData })
-        } else {
-            None
-        }
-    }
-
-    /// Return the number of strong [`Gc<T>`] handles to this allocation, or `0`
-    /// if the allocation has already been dropped or collected.
-    #[inline(always)]
-    pub fn strong_count(&self) -> usize {
-        self.header().strong_count()
-    }
-
-    /// Upper bound on the number of weak pointers to this allocation.
-    ///
-    /// May include internal dirty-buffer or cycle-collector pins; do not use
-    /// for synchronization.
-    #[inline(always)]
-    pub fn weak_count(&self) -> usize {
-        self.header().weak_count()
-    }
-
-    /// Return `true` if `self` and `other` point to the same allocation.
-    #[inline(always)]
-    pub fn ptr_eq(&self, other: &Self) -> bool {
-        self.ptr == other.ptr
-    }
-
-    /// Return a raw pointer to the contained value.
-    ///
-    /// The returned pointer may be dangling if all strong handles have been
-    /// dropped or collected; do not dereference without calling
-    /// [`upgrade`](Self::upgrade) first.
-    #[inline(always)]
-    pub fn as_ptr(&self) -> *const T {
-        unsafe { (&raw const (*self.ptr.as_ptr()).value).cast::<T>() }
-    }
-}
-
-impl<T: Trace + 'static> Clone for WeakGc<T> {
-    /// Clone this weak handle.
-    ///
-    /// Aborts the process if the weak count reaches `2^23` (8,388,608).
-    #[inline(always)]
-    fn clone(&self) -> Self {
-        self.header().clone_weak();
-        Self { ptr: self.ptr, _marker: PhantomData }
-    }
-}
-
-impl<T: Trace + 'static> Drop for WeakGc<T> {
-    #[inline]
-    fn drop(&mut self) {
-        unsafe { release_weak(self.ptr.cast(), &GcBox::<T>::VTABLE) };
-    }
-}
-
-impl<T: Trace + 'static> fmt::Debug for WeakGc<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "(WeakGc)")
-    }
-}
-
-crate::trace::impl_acyclic_leaf!(generic [T: Trace + 'static] for WeakGc<T>);

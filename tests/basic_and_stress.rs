@@ -13,7 +13,7 @@ use std::{
 };
 use trashpit::{
     Gc, GcMutex, GcOnceLock, GcRwLock, GcSlice, HeaderSlice, ThinGc, Trace, TraceResult,
-    Visitor, WeakGc, collect, set_collect_threshold,
+    Visitor, collect, set_collect_threshold,
 };
 
 // ---------------------------------------------------------------------------
@@ -126,6 +126,15 @@ enum DynVal {
     Pair(Gc<DynVal>, Gc<DynVal>),
     Slice(GcSlice<DynVal>),
     Cell(Gc<GcRwLock<Option<DynVal>>>),
+    Tracked(StdArc<AtomicUsize>, Gc<GcRwLock<Option<DynVal>>>),
+}
+
+impl Drop for DynVal {
+    fn drop(&mut self) {
+        if let DynVal::Tracked(drops, _) = self {
+            drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 }
 
 unsafe impl Trace for DynVal {
@@ -136,7 +145,7 @@ unsafe impl Trace for DynVal {
             DynVal::Int(_) => true,
             DynVal::Pair(a, b) => Gc::is_acyclic(a) && Gc::is_acyclic(b),
             DynVal::Slice(s) => ThinGc::is_acyclic(s),
-            DynVal::Cell(_) => false,
+            DynVal::Cell(_) | DynVal::Tracked(_, _) => false,
         }
     }
 
@@ -148,13 +157,13 @@ unsafe impl Trace for DynVal {
                 b.trace(visitor)
             }
             DynVal::Slice(s) => s.trace(visitor),
-            DynVal::Cell(c) => c.trace(visitor),
+            DynVal::Cell(c) | DynVal::Tracked(_, c) => c.trace(visitor),
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Basic, acyclic, cycle, and WeakGc tests
+// Basic, acyclic, and cycle tests
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -268,32 +277,10 @@ fn cycle_pointing_to_reachable_node_keeps_reachable_alive() {
 }
 
 #[test]
-fn weak_gc_does_not_pin_cycle_and_expires_cleanly() {
-    let drops = StdArc::new(AtomicUsize::new(0));
-    let weak: WeakGc<RwNode>;
-    {
-        let a = RwNode::new(1, drops.clone());
-        let b = RwNode::new(2, drops.clone());
-        *a.next.write() = Some(b.clone());
-        *b.next.write() = Some(a.clone());
-        weak = Gc::downgrade(&a);
-        assert_eq!(Gc::weak_count(&a), 1);
-        assert!(weak.upgrade().is_some());
-    }
-    // Cycle still alive until collect, so weak can still upgrade before collect.
-    assert_eq!(drops.load(Ordering::SeqCst), 0);
-    collect();
-    assert_eq!(drops.load(Ordering::SeqCst), 2);
-    assert!(weak.upgrade().is_none());
-    assert_eq!(weak.strong_count(), 0);
-    drop(weak);
-}
-
-#[test]
 fn chunkmap_recycling_and_as_ptr_mut_provenance() {
     let drops = StdArc::new(AtomicUsize::new(0));
     let mut node = RwNode::new(10, drops.clone());
-    // Dropping `clone` puts `node` in this thread's local dirty buffer (weak == 2).
+    // Dropping `clone` puts `node` in this thread's local dirty buffer (`pin == 2`).
     // `get_mut` must clean the local dirty buffer so recycling succeeds without
     // calling `collect()`. Retry a few times in case a parallel test's `collect()`
     // momentarily pins `node` between `drop(clone)` and `get_mut`.
@@ -302,7 +289,6 @@ fn chunkmap_recycling_and_as_ptr_mut_provenance() {
         let clone = node.clone();
         drop(clone);
         if Gc::get_mut(&mut node).is_some() {
-            assert_eq!(Gc::weak_count(&node), 0);
             cleaned = true;
             break;
         }
@@ -527,9 +513,9 @@ fn thin_gc_alignments_empty_and_zst() {
 
     let mut s: GcSlice<i64> = [10, 20, 30].into();
     assert_eq!(s.slice(), &[10, 20, 30]);
-    let w = ThinGc::downgrade(&s);
+    let s2 = s.clone();
     assert!(ThinGc::get_mut(&mut s).is_none());
-    drop(w);
+    drop(s2);
     let hs: &mut HeaderSlice<(), [i64]> = ThinGc::get_mut(&mut s).unwrap();
     hs.slice[1] = 99;
     assert_eq!(s.slice(), &[10, 99, 30]);
@@ -573,7 +559,7 @@ fn thin_gc_panic_during_iter_cleans_up_without_leaks() {
 }
 
 #[test]
-fn thin_gc_cycles_and_weak_collect() {
+fn thin_gc_cycles_collect() {
     struct SliceNode {
         children: GcRwLock<Option<GcSlice<Gc<SliceNode>>>>,
         drops: StdArc<AtomicUsize>,
@@ -594,7 +580,6 @@ fn thin_gc_cycles_and_weak_collect() {
     }
 
     let drops = StdArc::new(AtomicUsize::new(0));
-    let weak_slice;
     {
         let a =
             Gc::new(SliceNode { children: GcRwLock::new(None), drops: drops.clone() });
@@ -602,13 +587,11 @@ fn thin_gc_cycles_and_weak_collect() {
             Gc::new(SliceNode { children: GcRwLock::new(None), drops: drops.clone() });
         let sa: GcSlice<Gc<SliceNode>> = [a.clone(), b.clone()].into();
         assert!(!ThinGc::is_acyclic(&sa));
-        weak_slice = ThinGc::downgrade(&sa);
         *a.children.write() = Some(sa);
         *b.children.write() = Some([a.clone()].into());
     }
     collect();
     assert_eq!(drops.load(Ordering::SeqCst), 2);
-    assert!(weak_slice.upgrade().is_none());
 }
 
 #[test]
@@ -634,7 +617,7 @@ fn deep_cyclic_ring_100k_collects_without_stack_overflow() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn multithreaded_cycles_mutations_weak_and_auto_collect() {
+fn multithreaded_cycles_mutations_and_auto_collect() {
     const ITERS: usize = if cfg!(miri) { 24 } else { 400 };
     set_collect_threshold(128);
     let drops = StdArc::new(AtomicUsize::new(0));
@@ -660,7 +643,7 @@ fn multithreaded_cycles_mutations_weak_and_auto_collect() {
         handles.push(thread::spawn(move || {
             barrier.wait();
             for iter in 0..ITERS {
-                // Build a local 3-cycle + WeakGc + temporary link to shared anchors.
+                // Build a local 3-cycle + exercise concurrent anchor mutations.
                 let n0 = RwNode::new(tid * 1000 + iter, drops.clone());
                 let n1 = RwNode::new(tid * 1000 + iter, drops.clone());
                 let n2 = RwNode::new(tid * 1000 + iter, drops.clone());
@@ -669,8 +652,6 @@ fn multithreaded_cycles_mutations_weak_and_auto_collect() {
                 *n0.next.write() = Some(n1.clone());
                 *n1.next.write() = Some(n2.clone());
                 *n2.next.write() = Some(n0.clone());
-
-                let w = Gc::downgrade(&n1);
 
                 // Exercise concurrent reads/writes on shared live anchor cycle.
                 {
@@ -684,20 +665,9 @@ fn multithreaded_cycles_mutations_weak_and_auto_collect() {
                     *b.next.write() = Some(a.clone());
                 }
 
-                // Upgrade weak before dropping strongs.
-                let up = w.upgrade().unwrap();
-                assert!(up.next.read_alive().is_some());
-                drop(up);
                 drop(n0);
                 drop(n1);
                 drop(n2);
-                if iter % 17 == 0 {
-                    // May succeed or return None depending on concurrent auto-collect,
-                    // but if Some, its lock MUST still be alive!
-                    if let Some(live) = w.upgrade() {
-                        assert!(live.next.read_alive().is_some());
-                    }
-                }
             }
         }));
     }
@@ -761,48 +731,26 @@ fn thread_exit_delivers_dirty_cycles_without_panic_or_leak() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn weak_as_ptr_concurrent_with_drop() {
-    for _ in 0..256 {
-        let g = Gc::new(vec![1u64, 2, 3, 4]);
-        let expected = Gc::as_ptr(&g) as usize;
-        let w = Gc::downgrade(&g);
-        let t = thread::spawn(move || {
-            for _ in 0..32 {
-                assert_eq!(w.as_ptr() as usize, expected);
-            }
-        });
-        drop(g);
-        t.join().unwrap();
-
-        let s: GcSlice<u64> = ThinGc::from_slice(&[10, 20, 30]);
-        let expected_thin = ThinGc::as_ptr(&s) as *const () as usize;
-        let wt = ThinGc::downgrade(&s);
-        let t2 = thread::spawn(move || {
-            for _ in 0..32 {
-                assert_eq!(wt.as_ptr() as *const () as usize, expected_thin);
-            }
-        });
-        drop(s);
-        t2.join().unwrap();
-    }
-}
-
-#[test]
 fn forgotten_rwlock_read_guard_does_not_hang_collect() {
-    static KEEP_ROOT: StdOnceLock<Gc<RwNode>> = StdOnceLock::new();
+    #[allow(dead_code)]
+    struct StaticPtr(*const RwNode);
+    unsafe impl Send for StaticPtr {}
+    unsafe impl Sync for StaticPtr {}
+
+    static KEEP_ROOT: StdOnceLock<StaticPtr> = StdOnceLock::new();
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let drops = StdArc::new(AtomicUsize::new(0));
-        let n = RwNode::new(1, drops);
+        let n = RwNode::new(1, drops.clone());
         *n.next.write() = Some(n.clone());
-        let weak = Gc::downgrade(&n);
+        // Park a pointer in a static so Miri/LSAN treat the intentionally
+        // leaked-guard cycle as rooted.
+        let _ = KEEP_ROOT.set(StaticPtr(Gc::as_ptr(&n)));
         mem::forget(n.next.read());
         drop(n);
         collect();
-        // `Validate` must have failed `try_write()` and rolled back `DYING`.
-        let revived = weak.upgrade().expect("DYING must be rolled back on leaked reader");
-        // Park in a static so LSAN treats the intentionally leaked-guard cycle as rooted.
-        let _ = KEEP_ROOT.set(revived);
+        // `Validate` must have failed `try_write()` and left the cycle alive.
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
         let _ = tx.send(());
     });
     rx.recv_timeout(Duration::from_secs(5))
@@ -1028,34 +976,34 @@ fn with_mut_acyclic_preserves_and_clears_on_cyclic_or_panic() {
     drop(snap);
 
     // Dropping the guard clears ACYCLIC so cycles through `g` collect.
+    let drops1 = StdArc::new(AtomicUsize::new(0));
     let cell = Gc::new(GcRwLock::new(None));
     {
         let (v, _guard) = Gc::make_mut_acyclic(&mut g);
-        *v = DynVal::Cell(cell.clone());
+        *v = DynVal::Tracked(drops1.clone(), cell.clone());
     }
     assert!(!Gc::is_acyclic(&g));
     *cell.write() = Some(DynVal::Pair(g.clone(), g.clone()));
-    let weak = Gc::downgrade(&g);
     drop((cell, g));
     collect();
-    assert!(weak.upgrade().is_none());
+    assert_eq!(drops1.load(Ordering::SeqCst), 1);
 
     // Panic before keep_acyclic clears ACYCLIC even if cyclic value was written before panic.
+    let drops2 = StdArc::new(AtomicUsize::new(0));
     let mut g2 = Gc::new(DynVal::Int(7));
     assert!(Gc::is_acyclic(&g2));
     let cell2 = Gc::new(GcRwLock::new(None));
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let (v, _guard) = Gc::make_mut_acyclic(&mut g2);
-        *v = DynVal::Cell(cell2.clone());
+        *v = DynVal::Tracked(drops2.clone(), cell2.clone());
         panic!("mid-mutation panic");
     }));
     assert!(res.is_err());
     assert!(!Gc::is_acyclic(&g2));
     *cell2.write() = Some(DynVal::Pair(g2.clone(), g2.clone()));
-    let weak2 = Gc::downgrade(&g2);
     drop((cell2, g2));
     collect();
-    assert!(weak2.upgrade().is_none());
+    assert_eq!(drops2.load(Ordering::SeqCst), 1);
 }
 
 // Safe code can keep the flag on a value that reaches a lock by leaking the
@@ -1063,22 +1011,28 @@ fn with_mut_acyclic_preserves_and_clears_on_cyclic_or_panic() {
 // not collected, and it is freed normally once the cycle is broken by hand.
 #[test]
 fn leaked_acyclic_guard_keeps_the_flag_and_only_leaks() {
+    let drops = StdArc::new(AtomicUsize::new(0));
     let cell = Gc::new(GcRwLock::new(None));
     let mut g = Gc::new(DynVal::Int(1));
     {
         let (v, guard) = Gc::get_mut_acyclic(&mut g).unwrap();
-        *v = DynVal::Cell(cell.clone());
+        *v = DynVal::Tracked(drops.clone(), cell.clone());
         mem::forget(guard);
     }
     assert!(Gc::is_acyclic(&g));
     *cell.write() = Some(DynVal::Pair(g.clone(), g.clone()));
-    let (weak, weak_cell) = (Gc::downgrade(&g), Gc::downgrade(&cell));
+    // Keep a raw pointer solely to verify non-collection and then break the
+    // leaked cycle by hand so Miri/LSAN report zero leaks.
+    let cell_ptr = Gc::as_ptr(&cell);
     drop((g, cell));
     collect();
-    let cell = weak_cell.upgrade().expect("a cycle through a flagged box was collected");
-    *cell.write() = None;
-    drop(cell);
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        0,
+        "a cycle through a flagged box was collected"
+    );
+    let old = unsafe { (*cell_ptr).write().take() };
+    drop(old);
     collect();
-    assert!(weak.upgrade().is_none());
-    assert!(weak_cell.upgrade().is_none());
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
 }

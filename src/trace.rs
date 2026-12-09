@@ -8,16 +8,15 @@
 //! 1. `trace` must only visit [`Gc`](crate::Gc), [`ThinGc`](crate::ThinGc), and
 //!    cooperative lock values directly owned by `self`, and must visit each
 //!    owned handle **at most once** per `trace` call. Never fabricate or
-//!    duplicate handles (e.g. via `WeakGc::upgrade()` or a static/global).
+//!    duplicate handles (e.g. from a static/global).
 //! 2. Between repeated `trace` calls on the same `self`, the set of visited
 //!    handles and locks must not change unless a cooperative lock
 //!    ([`GcMutex`](crate::GcMutex), [`GcRwLock`](crate::GcRwLock),
 //!    [`GcOnceLock`](crate::GcOnceLock)) guarding them was written in between.
 //! 3. `trace` runs while the collector holds its internal `COLLECTING` lock and
 //!    `DFS_PIN` / `DYING` flags. It must not clone or drop `Gc`/`ThinGc`
-//!    handles, call `WeakGc::upgrade` / `WeakThinGc::upgrade`, acquire
-//!    non-cooperative locks that could deadlock with `collect()`, or panic (a
-//!    panic inside `trace` aborts the process).
+//!    handles, acquire non-cooperative locks that could deadlock with
+//!    `collect()`, or panic (a panic inside `trace` aborts the process).
 //!
 //! # Completeness (cycle reclamation)
 //!
@@ -85,17 +84,16 @@ pub type TraceResult = Result<(), TraceAbort>;
 /// 1. [`trace`](Self::trace) must only visit [`Gc`](crate::Gc),
 ///    [`ThinGc`](crate::ThinGc), and cooperative lock values directly owned by
 ///    `self`, and must visit each owned handle **at most once** per `trace`
-///    call. Never fabricate or duplicate handles (for example via
-///    [`WeakGc::upgrade`](crate::WeakGc::upgrade) or a static/global).
+///    call. Never fabricate or duplicate handles (for example from a
+///    static/global).
 /// 2. Between repeated `trace` calls on the same `self`, the set of visited
 ///    handles and locks must not change unless a cooperative lock
 ///    ([`GcMutex`](crate::GcMutex), [`GcRwLock`](crate::GcRwLock),
 ///    [`GcOnceLock`](crate::GcOnceLock)) guarding them was written in between.
 /// 3. `trace` runs while the collector holds its internal lock and pin flags.
-///    It must not clone or drop `Gc`/`ThinGc` handles, call `WeakGc::upgrade`
-///    or `WeakThinGc::upgrade`, acquire non-cooperative locks that could
-///    deadlock with [`collect`](crate::collect), or panic (a panic inside
-///    `trace` aborts the process).
+///    It must not clone or drop `Gc`/`ThinGc` handles, acquire non-cooperative
+///    locks that could deadlock with [`collect`](crate::collect), or panic (a
+///    panic inside `trace` aborts the process).
 ///
 /// # Completeness (cycle reclamation)
 ///
@@ -170,7 +168,6 @@ macro_rules! impl_acyclic_leaf {
         }
     };
 }
-pub(crate) use impl_acyclic_leaf;
 
 macro_rules! impl_iter_trace {
     ([$($gen:tt)*] $ty:ty => $elem:ty) => {

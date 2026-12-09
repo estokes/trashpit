@@ -1,9 +1,9 @@
-//! Single-word thin cycle-collected header+slice pointer [`ThinGc<H, T>`] and
-//! weak pointer [`WeakThinGc<H, T>`], modeled after `triomphe::ThinArc`.
+//! Single-word thin cycle-collected header+slice pointer [`ThinGc<H, T>`],
+//! modeled after `triomphe::ThinArc`.
 
 use crate::{
     collect::{BoxVTable, Visitor},
-    header::{GcHeader, drop_strong, release_weak},
+    header::{GcHeader, drop_strong},
     trace::{Trace, TraceResult},
 };
 use std::{
@@ -163,8 +163,8 @@ impl<H: Trace + 'static, T: Trace + 'static> ThinVTable<H, T> {
             }
         }
 
-        // `length` must never be borrowed mutably: `WeakThinGc::as_ptr` may read
-        // it from another thread while the value is being dropped.
+        // Drop `header` and `slice` via raw field projections without mutably
+        // borrowing `length`, which `dealloc_box_erased` reads after teardown.
         let data = unsafe { data_ptr_mut::<H, T>(ptr.cast::<u8>()) };
         let _slice = DropSlice(unsafe { &raw mut (*data).slice });
         unsafe { ptr::drop_in_place(&raw mut (*data).header) };
@@ -193,16 +193,6 @@ pub struct ThinGc<H: Trace + 'static, T: Trace + 'static> {
     _marker: PhantomData<ThinGcBox<H, [T]>>,
 }
 
-/// Non-owning thin weak handle to a [`ThinGc<H, T>`].
-///
-/// Created with [`ThinGc::downgrade`] and upgraded via
-/// [`WeakThinGc::upgrade`]. Pointer-sized, with niche optimization for
-/// `Option<WeakThinGc<H, T>>`.
-pub struct WeakThinGc<H: Trace + 'static, T: Trace + 'static> {
-    ptr: NonNull<u8>,
-    _marker: PhantomData<ThinGcBox<H, [T]>>,
-}
-
 /// Convenience alias for an 8-byte cycle-collected slice without extra header data.
 pub type GcSlice<T> = ThinGc<(), T>;
 
@@ -214,19 +204,9 @@ unsafe impl<H: Trace + Send + Sync + 'static, T: Trace + Send + Sync + 'static> 
     for ThinGc<H, T>
 {
 }
-unsafe impl<H: Trace + Send + Sync + 'static, T: Trace + Send + Sync + 'static> Send
-    for WeakThinGc<H, T>
-{
-}
-unsafe impl<H: Trace + Send + Sync + 'static, T: Trace + Send + Sync + 'static> Sync
-    for WeakThinGc<H, T>
-{
-}
 
 const _: () = assert!(size_of::<ThinGc<(), u64>>() == size_of::<usize>());
 const _: () = assert!(size_of::<Option<ThinGc<(), u64>>>() == size_of::<usize>());
-const _: () = assert!(size_of::<WeakThinGc<(), u64>>() == size_of::<usize>());
-const _: () = assert!(size_of::<Option<WeakThinGc<(), u64>>>() == size_of::<usize>());
 
 impl<H: Trace + 'static, T: Trace + 'static> ThinGc<H, T> {
     fn from_header_and_iter_inner<I>(
@@ -385,17 +365,6 @@ impl<H: Trace + 'static, T: Trace + 'static> ThinGc<H, T> {
         this.gc_header().strong_count()
     }
 
-    /// Upper bound on the number of weak pointers to this allocation.
-    ///
-    /// In addition to user [`WeakThinGc`] handles, this count may include
-    /// internal dirty-buffer or cycle-collector pins (and during last-strong
-    /// teardown while `Drop` runs, the collective weak pin). Do not use this
-    /// count for synchronization.
-    #[inline(always)]
-    pub fn weak_count(this: &Self) -> usize {
-        this.gc_header().weak_count()
-    }
-
     /// Return `true` if this allocation is statically or dynamically marked
     /// acyclic and therefore uses the lock-free drop fast path.
     #[inline(always)]
@@ -403,17 +372,8 @@ impl<H: Trace + 'static, T: Trace + 'static> ThinGc<H, T> {
         !ThinVTable::<H, T>::MAY_CYCLE || this.gc_header().is_acyclic()
     }
 
-    /// Create a new [`WeakThinGc`] pointing to this allocation.
-    ///
-    /// Aborts the process if the weak count reaches `2^23` (8,388,608).
-    #[inline]
-    pub fn downgrade(this: &Self) -> WeakThinGc<H, T> {
-        this.gc_header().clone_weak();
-        WeakThinGc { ptr: this.ptr, _marker: PhantomData }
-    }
-
-    /// Return `&mut HeaderSlice<H, [T]>` iff there are no other strong, weak,
-    /// or collector references to this allocation.
+    /// Return `&mut HeaderSlice<H, [T]>` iff there are no other strong or
+    /// collector references to this allocation.
     ///
     /// Clears any recent local dirty-buffer pin first so thread-local recycling
     /// succeeds. Conservatively clears the dynamic `ACYCLIC` flag when either
@@ -463,8 +423,8 @@ where
     T: Trace + Clone + Send + Sync + 'static,
 {
     /// Make a mutable reference into this `ThinGc`, cloning the header and
-    /// slice into a fresh allocation if there are other strong, weak, or
-    /// collector references. Conservatively clears `ACYCLIC`.
+    /// slice into a fresh allocation if there are other strong or collector
+    /// references. Conservatively clears `ACYCLIC`.
     #[inline]
     pub fn make_mut(this: &mut Self) -> &mut HeaderSlice<H, [T]> {
         if !this.gc_header().try_get_mut(this.ptr.cast(), ThinVTable::<H, T>::MAY_CYCLE) {
@@ -584,7 +544,8 @@ impl<H: Trace + 'static, T: Trace + 'static> Deref for ThinGc<H, T> {
 impl<H: Trace + 'static, T: Trace + 'static> Clone for ThinGc<H, T> {
     /// Clone this strong handle.
     ///
-    /// Aborts the process if the strong count reaches `2^29` (536,870,912).
+    /// Aborts the process if the strong count reaches `2^47`
+    /// (140,737,488,355,328).
     #[inline(always)]
     fn clone(&self) -> Self {
         self.gc_header().clone_strong();
@@ -694,85 +655,3 @@ where
         (**self).hash(state);
     }
 }
-
-// ---------------------------------------------------------------------------
-// WeakThinGc
-// ---------------------------------------------------------------------------
-
-impl<H: Trace + 'static, T: Trace + 'static> WeakThinGc<H, T> {
-    #[inline(always)]
-    fn gc_header(&self) -> &GcHeader {
-        unsafe { &*self.ptr.as_ptr().cast::<GcHeader>() }
-    }
-
-    /// Attempt to upgrade to a strong [`ThinGc<H, T>`].
-    ///
-    /// Aborts the process if the strong count reaches `2^29` (536,870,912).
-    #[inline]
-    pub fn upgrade(&self) -> Option<ThinGc<H, T>> {
-        if self.gc_header().upgrade_weak() {
-            Some(ThinGc { ptr: self.ptr, _marker: PhantomData })
-        } else {
-            None
-        }
-    }
-
-    /// Return the number of strong [`ThinGc<H, T>`] handles to this allocation,
-    /// or `0` if the allocation has already been dropped or collected.
-    #[inline(always)]
-    pub fn strong_count(&self) -> usize {
-        self.gc_header().strong_count()
-    }
-
-    /// Upper bound on the number of weak pointers to this allocation.
-    ///
-    /// May include internal dirty-buffer or cycle-collector pins; do not use
-    /// for synchronization.
-    #[inline(always)]
-    pub fn weak_count(&self) -> usize {
-        self.gc_header().weak_count()
-    }
-
-    /// Return `true` if `self` and `other` point to the same allocation.
-    #[inline(always)]
-    pub fn ptr_eq(&self, other: &Self) -> bool {
-        self.ptr == other.ptr
-    }
-
-    /// Raw pointer to the contained `HeaderSlice<H, [T]>`.
-    ///
-    /// The returned pointer may be dangling if all strong handles have been
-    /// dropped; do not dereference without upgrading first.
-    #[inline(always)]
-    pub fn as_ptr(&self) -> *const HeaderSlice<H, [T]> {
-        unsafe { data_ptr_mut::<H, T>(self.ptr) as *const HeaderSlice<H, [T]> }
-    }
-}
-
-impl<H: Trace + 'static, T: Trace + 'static> Clone for WeakThinGc<H, T> {
-    /// Clone this weak handle.
-    ///
-    /// Aborts the process if the weak count reaches `2^23` (8,388,608).
-    #[inline(always)]
-    fn clone(&self) -> Self {
-        self.gc_header().clone_weak();
-        Self { ptr: self.ptr, _marker: PhantomData }
-    }
-}
-
-impl<H: Trace + 'static, T: Trace + 'static> Drop for WeakThinGc<H, T> {
-    #[inline]
-    fn drop(&mut self) {
-        unsafe { release_weak(self.ptr.cast(), &ThinVTable::<H, T>::VTABLE) };
-    }
-}
-
-impl<H: Trace + 'static, T: Trace + 'static> fmt::Debug for WeakThinGc<H, T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "(WeakThinGc)")
-    }
-}
-
-crate::trace::impl_acyclic_leaf!(
-    generic [H: Trace + 'static, T: Trace + 'static] for WeakThinGc<H, T>
-);

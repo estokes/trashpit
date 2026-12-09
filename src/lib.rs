@@ -2,9 +2,9 @@
 //! interior mutability.
 //!
 //! `trashpit` provides 8-byte shared pointers ([`Gc<T>`], [`ThinGc<H, T>`],
-//! [`GcSlice<T>`]) and weak handles ([`WeakGc<T>`], [`WeakThinGc<H, T>`])
-//! paired with collector-aware locks ([`GcMutex<T>`], [`GcRwLock<T>`],
-//! [`GcOnceLock<T>`]).
+//! [`GcSlice<T>`]) — a cycle-collecting replacement for `triomphe::Arc` and
+//! `triomphe::ThinArc` — paired with collector-aware locks ([`GcMutex<T>`],
+//! [`GcRwLock<T>`], [`GcOnceLock<T>`]).
 //!
 //! Acyclic values drop immediately at `Arc` speed without touching the cycle
 //! collector. Reference cycles that become unreachable are reclaimed
@@ -19,24 +19,33 @@
 //! ```
 //! # #[cfg(feature = "derive")]
 //! # {
+//! use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 //! use trashpit::{Gc, GcMutex, Trace, collect};
 //!
 //! #[derive(Trace)]
 //! struct Node {
 //!     label: &'static str,
 //!     next: GcMutex<Option<Gc<Node>>>,
+//!     #[trace(ignore)]
+//!     drops: Arc<AtomicUsize>,
 //! }
 //!
-//! let weak = {
-//!     let a = Gc::new(Node { label: "a", next: GcMutex::new(None) });
-//!     let b = Gc::new(Node { label: "b", next: GcMutex::new(Some(a.clone())) });
+//! impl Drop for Node {
+//!     fn drop(&mut self) {
+//!         self.drops.fetch_add(1, Ordering::Relaxed);
+//!     }
+//! }
+//!
+//! let drops = Arc::new(AtomicUsize::new(0));
+//! {
+//!     let a = Gc::new(Node { label: "a", next: GcMutex::new(None), drops: drops.clone() });
+//!     let b = Gc::new(Node { label: "b", next: GcMutex::new(Some(a.clone())), drops: drops.clone() });
 //!     *a.next.lock() = Some(b.clone());
 //!     assert_eq!(a.label, "a");
-//!     Gc::downgrade(&a)
-//! };
+//! }
 //!
 //! collect();
-//! assert!(weak.upgrade().is_none());
+//! assert_eq!(drops.load(Ordering::Relaxed), 2);
 //! # }
 //! ```
 //!
@@ -106,11 +115,11 @@ mod thin;
 mod trace;
 
 pub use collect::{Visitor, collect, set_collect_threshold};
-pub use gc::{AcyclicGuard, Gc, WeakGc};
+pub use gc::{AcyclicGuard, Gc};
 pub use lock::{
     GcMutex, GcMutexGuard, GcOnceLock, GcRwLock, GcRwLockReadGuard, GcRwLockWriteGuard,
 };
-pub use thin::{GcSlice, HeaderSlice, ThinGc, WeakThinGc};
+pub use thin::{GcSlice, HeaderSlice, ThinGc};
 pub use trace::{Trace, TraceAbort, TraceResult};
 #[cfg(feature = "derive")]
 pub use trashpit_derive::Trace;
@@ -207,8 +216,8 @@ mod derive_compile_fail_tests {
 
 #[cfg(doctest)]
 mod guard_compile_fail_tests {
-    /// `AcyclicGuard<'a>` borrows the `Gc` exclusively, so `Gc::downgrade`
-    /// while the guard is live is rejected at compile time:
+    /// `AcyclicGuard<'a>` borrows the `Gc` exclusively, so cloning `g` while
+    /// the guard is live is rejected at compile time:
     ///
     /// ```compile_fail,E0502
     /// use trashpit::Gc;
@@ -216,12 +225,12 @@ mod guard_compile_fail_tests {
     /// let mut g = Gc::new(1u64);
     /// let (v, guard) = Gc::get_mut_acyclic(&mut g).unwrap();
     /// *v = 2;
-    /// let _w = Gc::downgrade(&g);
+    /// let _c = g.clone();
     /// drop(guard);
     /// ```
     ///
     /// Stable rustdoc does not check the error code, so the same code without
-    /// the `downgrade` must compile:
+    /// the `clone` must compile:
     ///
     /// ```
     /// use trashpit::Gc;

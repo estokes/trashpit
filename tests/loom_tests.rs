@@ -148,70 +148,6 @@ fn loom_rwlock_move_during_collect() {
     assert!(SCHEDULES.load(HostOrdering::Relaxed) > 10);
 }
 
-/// `WeakGc::upgrade()` racing with `collect()` on an unreachable self-cycle.
-#[test]
-fn loom_weak_upgrade_vs_collect_dead_cycle() {
-    static UPGRADED: HostAtomicUsize = HostAtomicUsize::new(0);
-    static EXPIRED: HostAtomicUsize = HostAtomicUsize::new(0);
-    loom::model(|| {
-        let drops = StdArc::new(AtomicUsize::new(0));
-        let a = Node::new(drops.clone());
-        *a.next.write() = Some(a.clone());
-        let weak = Gc::downgrade(&a);
-        drop(a);
-
-        let t2 = thread::spawn(move || {
-            match weak.upgrade() {
-                Some(live) => {
-                    UPGRADED.fetch_add(1, HostOrdering::Relaxed);
-                    assert!(live.next.read_alive().is_some());
-                    drop(live);
-                }
-                None => {
-                    EXPIRED.fetch_add(1, HostOrdering::Relaxed);
-                }
-            }
-            drop(weak);
-        });
-
-        collect();
-        t2.join().unwrap();
-
-        collect();
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
-    });
-    assert!(UPGRADED.load(HostOrdering::Relaxed) > 0);
-    assert!(EXPIRED.load(HostOrdering::Relaxed) > 0);
-}
-
-/// `WeakGc::upgrade()` racing with `collect()` while an external strong ref exists.
-#[test]
-fn loom_weak_upgrade_never_falsely_fails_when_live() {
-    loom::model(|| {
-        let drops = StdArc::new(AtomicUsize::new(0));
-        let a = Node::new(drops.clone());
-        *a.next.write() = Some(a.clone());
-        let a_extra = a.clone();
-        let weak = Gc::downgrade(&a);
-        drop(a_extra);
-
-        let t2 = thread::spawn(move || {
-            let up = weak.upgrade().expect("live WeakGc must never fail to upgrade");
-            assert!(up.next.read_alive().is_some());
-            drop(up);
-            drop(weak);
-        });
-
-        collect();
-        t2.join().unwrap();
-        assert!(a.next.read_alive().is_some());
-        drop(a);
-
-        collect();
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
-    });
-}
-
 /// Final strong drop racing with `collect()`'s `DFS_PIN`: value must be dropped
 /// exactly once and box deallocated cleanly.
 #[test]
@@ -347,37 +283,6 @@ fn loom_nested_boxed_lock_replace_during_collect() {
 
         collect();
         assert_eq!(drops.load(Ordering::SeqCst), 1);
-    });
-}
-
-/// Two-node cycle `A <-> B` where `A` is externally held and `B` has a `WeakGc`:
-/// Thread 2 upgrades `WeakGc<B>` while `collect()` runs; `WeakGc<B>::upgrade()`
-/// must NEVER return `None`, even if `DYING` is tentatively set and rolled back.
-#[test]
-fn loom_weak_upgrade_tentative_dying_rollback() {
-    bounded(2, || {
-        let drops = StdArc::new(AtomicUsize::new(0));
-        let a = Node::new(drops.clone());
-        let b = Node::new(drops.clone());
-        *a.next.write() = Some(b.clone());
-        *b.next.write() = Some(a.clone());
-        let weak_b = Gc::downgrade(&b);
-        drop(b);
-
-        let t2 = thread::spawn(move || {
-            let live_b = weak_b.upgrade().expect("live B must never fail upgrade");
-            assert!(live_b.next.read_alive().is_some());
-            drop(live_b);
-            drop(weak_b);
-        });
-
-        collect();
-        t2.join().unwrap();
-        assert!(a.next.read_alive().is_some());
-        drop(a);
-
-        collect();
-        assert_eq!(drops.load(Ordering::SeqCst), 2);
     });
 }
 
@@ -545,9 +450,9 @@ fn loom_gc_oncelock_get_or_init_vs_collect() {
     });
 }
 
-/// (tp-18) `ThinGc` / `WeakThinGc` upgrade racing with `collect()` on a dead cycle.
+/// (tp-18) `ThinGc` cycle mutation racing with `collect()`.
 #[test]
-fn loom_thin_gc_weak_upgrade_vs_collect() {
+fn loom_thin_gc_cycle_move_during_collect() {
     struct ThinCell {
         next: GcRwLock<Option<ThinGc<ThinCell, u64>>>,
         drops: StdArc<AtomicUsize>,
@@ -565,27 +470,30 @@ fn loom_thin_gc_weak_upgrade_vs_collect() {
 
     bounded(2, || {
         let drops = StdArc::new(AtomicUsize::new(0));
-        let t = ThinGc::from_header_and_slice(
+        let a = ThinGc::from_header_and_slice(
             ThinCell { next: GcRwLock::new(None), drops: drops.clone() },
             &[1, 2],
         );
-        *t.header().next.write() = Some(t.clone());
-        let weak = ThinGc::downgrade(&t);
-        drop(t);
+        let b = ThinGc::from_header_and_slice(
+            ThinCell { next: GcRwLock::new(None), drops: drops.clone() },
+            &[3, 4],
+        );
+        *a.header().next.write() = Some(b.clone());
+        *b.header().next.write() = Some(a.clone());
+        drop(b);
 
         let th = thread::spawn(move || {
-            if let Some(live) = weak.upgrade() {
-                assert!(live.header().next.read_alive().is_some());
-                assert_eq!(live.slice(), &[1, 2]);
-                drop(live);
-            }
-            drop(weak);
+            let taken_b = a.header().next.write().take().unwrap();
+            drop(a);
+            assert!(taken_b.header().next.read_alive().is_some());
+            assert_eq!(taken_b.slice(), &[3, 4]);
+            drop(taken_b);
         });
 
         collect();
         th.join().unwrap();
         collect();
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
     });
 }
 

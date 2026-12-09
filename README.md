@@ -3,11 +3,11 @@
 Thread-safe, cycle-collecting reference-counted pointers with cooperative
 interior mutability.
 
-`trashpit` gives you `Arc`-like shared pointers (`Gc<T>`, `ThinGc<H, T>`,
-`GcSlice<T>`) and weak pointers (`WeakGc<T>`, `WeakThinGc<H, T>`) paired with
-collector-aware locks (`GcMutex<T>`, `GcRwLock<T>`, `GcOnceLock<T>`). Acyclic
-values drop immediately at `Arc` speed; reference cycles that become
-unreachable are reclaimed concurrently without stop-the-world pauses.
+`trashpit` gives you `triomphe::Arc`-like shared pointers (`Gc<T>`,
+`ThinGc<H, T>`, `GcSlice<T>`) paired with collector-aware locks (`GcMutex<T>`,
+`GcRwLock<T>`, `GcOnceLock<T>`). Acyclic values drop immediately at `Arc` speed;
+reference cycles that become unreachable are reclaimed concurrently without
+stop-the-world pauses.
 
 [API documentation on docs.rs](https://docs.rs/trashpit) · [Design document](DESIGN.md)
 
@@ -57,9 +57,10 @@ bit layout, and concurrency protocol.
 
 ## Highlights
 
-- **8-byte pointers with niche optimization**: `Gc<T>`, `WeakGc<T>`,
-  `ThinGc<H, T>`, `WeakThinGc<H, T>`, and their `Option<_>` wrappers are all
-  one pointer wide.
+- **8-byte pointers with niche optimization**: `Gc<T>`, `ThinGc<H, T>`,
+  `GcSlice<T>`, and their `Option<_>` wrappers are all one pointer wide, with
+  no user weak references (like `triomphe::Arc` / `ThinArc`) and a 48-bit
+  strong count.
 - **Static and dynamic acyclicity fast paths**:
   - Types that cannot reach a cooperative lock (`Trace::MAY_CYCLE == false`)
     compile down to plain reference counting with zero collector traffic.
@@ -91,26 +92,35 @@ trashpit = "0.1"
 Create a reference cycle and collect it once unreachable:
 
 ```rust
+use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 use trashpit::{Gc, GcMutex, Trace, collect};
 
 #[derive(Trace)]
 struct Node {
     name: &'static str,
     next: GcMutex<Option<Gc<Node>>>,
+    #[trace(ignore)]
+    drops: Arc<AtomicUsize>,
 }
 
-let weak = {
-    let a = Gc::new(Node { name: "a", next: GcMutex::new(None) });
-    let b = Gc::new(Node { name: "b", next: GcMutex::new(Some(a.clone())) });
+impl Drop for Node {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+let drops = Arc::new(AtomicUsize::new(0));
+{
+    let a = Gc::new(Node { name: "a", next: GcMutex::new(None), drops: drops.clone() });
+    let b = Gc::new(Node { name: "b", next: GcMutex::new(Some(a.clone())), drops: drops.clone() });
     *a.next.lock() = Some(b.clone());
 
     assert_eq!(a.name, "a");
-    Gc::downgrade(&a)
-};
+}
 
 // `a` and `b` keep each other alive until cycle collection runs.
 collect();
-assert!(weak.upgrade().is_none());
+assert_eq!(drops.load(Ordering::Relaxed), 2);
 ```
 
 Inline slices with `GcSlice` / `ThinGc`:
@@ -159,11 +169,9 @@ and enums, failing to compile if any non-ignored field does not implement
   across a `Gc` drop if any reachable `Drop` might acquire that lock — drop
   `Gc` handles after releasing locks, or disable automatic collection with
   `trashpit::set_collect_threshold(usize::MAX)`.
-- **`weak_count` is an upper bound**: `Gc::weak_count` / `ThinGc::weak_count`
-  may include internal dirty-buffer or collector pins in addition to user weak
-  handles.
-- **Count limits**: cloning aborts if strong count reaches `2^29` or weak count
-  reaches `2^23`.
+- **No weak pointers**: like `triomphe::Arc`, `trashpit` omits user weak
+  handles; the 48-bit strong counter aborts only at `2^47` (~140 trillion
+  handles).
 - **Architecture**: see [`DESIGN.md`](DESIGN.md) for the header bit layout,
   static-subgraph validation protocol, write/drop barriers, and proof sketch.
 

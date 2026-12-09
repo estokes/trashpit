@@ -67,35 +67,23 @@ unsafe impl Trace for CyclicPanic {
     }
 }
 
-/// (tp-06) Panicking inside `Drop` on acyclic (`weak == 1` and `weak > 1`) and
-/// cyclic (`s == 1 -> 0` with `weak == 1` and `DIRTY` `weak > 1`) handles must
-/// still deallocate / release the collective weak pin without leaking.
+/// (tp-06) Panicking inside `Drop` on acyclic (`pin == 1`) and cyclic
+/// (`s == 1 -> 0` with `pin == 1` and `DIRTY` `pin > 1`) handles must still
+/// deallocate / release the collective pin without leaking.
 #[test]
-fn tp06_panic_in_drop_deallocates_and_releases_weak() {
+fn tp06_panic_in_drop_deallocates_and_releases_pin() {
     let _g = SERIAL.lock().unwrap();
     set_collect_threshold(usize::MAX);
     let drops = StdArc::new(AtomicUsize::new(0));
 
-    // 1. Acyclic, weak == 1
+    // 1. Acyclic, pin == 1
     let res = panic::catch_unwind(panic::AssertUnwindSafe(|| {
         let g = Gc::new(PanicOnDrop { armed: true, drops: drops.clone() });
         drop(g);
     }));
     assert!(res.is_err());
 
-    // 2. Acyclic, weak > 1
-    let w = {
-        let g = Gc::new(PanicOnDrop { armed: true, drops: drops.clone() });
-        let w = Gc::downgrade(&g);
-        let res = panic::catch_unwind(panic::AssertUnwindSafe(move || drop(g)));
-        assert!(res.is_err());
-        w
-    };
-    assert_eq!(w.strong_count(), 0);
-    assert_eq!(w.weak_count(), 1, "the collective weak pin was not released");
-    drop(w);
-
-    // 3. Cyclic, s == 1 && weak == 1
+    // 2. Cyclic, s == 1 && pin == 1
     let res = panic::catch_unwind(panic::AssertUnwindSafe(|| {
         let g = Gc::new(CyclicPanic {
             next: GcRwLock::new(None),
@@ -106,27 +94,25 @@ fn tp06_panic_in_drop_deallocates_and_releases_weak() {
     }));
     assert!(res.is_err());
 
-    // 4. Cyclic, s == 1 && weak > 1 (dirty buffer pin)
+    // 3. Cyclic, s == 1 && pin > 1 (dirty buffer pin)
     let g = Gc::new(CyclicPanic {
         next: GcRwLock::new(None),
         armed: true,
         drops: drops.clone(),
     });
-    let w = Gc::downgrade(&g);
     let res = panic::catch_unwind(panic::AssertUnwindSafe(move || {
         let g2 = g.clone();
-        drop(g2); // queues DIRTY pin (`weak == 2`)
+        drop(g2); // queues DIRTY pin (`pin == 2`)
         drop(g);
     }));
     assert!(res.is_err());
 
     collect();
-    assert_eq!(drops.load(Ordering::SeqCst), 4);
-    assert_eq!(w.weak_count(), 1, "the collective weak pin was not released");
+    assert_eq!(drops.load(Ordering::SeqCst), 3);
 }
 
 /// (tp-05) A panic inside Phase 3 `taken_values` drop must still drop remaining
-/// taken values, run deferred value drops, release every weak pin (0 leaks),
+/// taken values, run deferred value drops, release every internal pin (0 leaks),
 /// clear `IN_PHASE3` / `PHASE3_STATE`, and leave `collect()` healthy.
 #[test]
 fn tp05_panic_in_phase3_drop_still_releases_all_pins() {
@@ -151,24 +137,20 @@ fn tp05_panic_in_phase3_drop_still_releases_all_pins() {
 
     let bomb_drops = StdArc::new(AtomicUsize::new(0));
     let payload_drops = StdArc::new(AtomicUsize::new(0));
-    let (weak_a, weak_b) = {
+    {
         let a = Gc::new(Bomb { next: GcRwLock::new(None), drops: bomb_drops.clone() });
         let b = Gc::new(Bomb { next: GcRwLock::new(None), drops: bomb_drops.clone() });
         *a.next.write() =
             Some((b.clone(), PanicOnDrop { armed: true, drops: payload_drops.clone() }));
         *b.next.write() =
             Some((a.clone(), PanicOnDrop { armed: false, drops: payload_drops.clone() }));
-        (Gc::downgrade(&a), Gc::downgrade(&b))
-    };
+    }
 
     let res = panic::catch_unwind(collect);
     assert!(res.is_err());
     // Both payloads and both cyclic boxes must have been dropped despite the panic.
     assert_eq!(payload_drops.load(Ordering::SeqCst), 2);
     assert_eq!(bomb_drops.load(Ordering::SeqCst), 2);
-    // Only the two `WeakGc` handles may still pin the boxes.
-    assert_eq!(weak_a.weak_count(), 1, "a collector weak pin was not released");
-    assert_eq!(weak_b.weak_count(), 1, "a collector weak pin was not released");
 
     // Subsequent collections must still work cleanly (no stuck Phase 3 state).
     let healthy_drops = StdArc::new(AtomicUsize::new(0));

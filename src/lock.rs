@@ -489,7 +489,7 @@ const ONCE_CLEARED: u8 = 3;
 /// Because a write-once cell is monotonic (`EMPTY -> SET` only; mutators can
 /// never remove an edge), it needs no `write_epoch` barrier: any handle stored
 /// after DFS read `EMPTY` was not counted during DFS (`internal_DFS <= internal_end`),
-/// so any surviving external handle is still caught by DFS roots, Step A/B count
+/// so any surviving external handle is still caught by DFS roots, validation count
 /// checks, or `drop_strong_cyclic`'s barrier.
 pub struct GcOnceLock<T: Trace> {
     state: AtomicU8,
