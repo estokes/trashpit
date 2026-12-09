@@ -163,55 +163,56 @@ impl GcHeader {
         }
     }
 
-    /// Verify unique ownership (`strong == 1 && weak == 1 && !DFS_PIN && !DYING &&
-    /// in_drop == 0`), first removing any local dirty-buffer pin on this thread.
+    /// Verify unique ownership (`strong == 1 && weak == 1 && !DIRTY && !DFS_PIN &&
+    /// !VALUE_DROPPED && !DYING && in_drop == 0`), first removing any local
+    /// dirty-buffer pin on this thread.
     /// Returns the observed `counts` word without modifying `ACYCLIC`.
+    #[inline]
     pub(crate) fn try_claim_unique(
         &self,
         ptr: NonNull<GcHeader>,
         may_cycle: bool,
     ) -> Option<u64> {
+        const UNIQUE_MASK: u64 = !ACYCLIC;
+        const UNIQUE_VAL: u64 = STRONG_ONE | WEAK_ONE;
+        const DIRTY_LOCAL_VAL: u64 = STRONG_ONE | (2 * WEAK_ONE) | DIRTY;
+
         let cur = self.counts.load(Ordering::Acquire);
-        if strong_of(cur) != 1 || (cur & DFS_PIN) != 0 || in_drop_of(cur) != 0 {
-            return None;
+        if (cur & UNIQUE_MASK) == UNIQUE_VAL {
+            return Some(cur);
         }
-        if may_cycle && (cur & DIRTY) != 0 && weak_of(cur) == 2 {
+        if may_cycle && (cur & UNIQUE_MASK) == DIRTY_LOCAL_VAL {
             mark_clean_local(BoxId(ptr));
+            let cur = self.counts.load(Ordering::Acquire);
+            if (cur & UNIQUE_MASK) == UNIQUE_VAL {
+                return Some(cur);
+            }
         }
-        let cur = self.counts.load(Ordering::Acquire);
-        if strong_of(cur) != 1
-            || weak_of(cur) != 1
-            || (cur & (DFS_PIN | DYING)) != 0
-            || in_drop_of(cur) != 0
-        {
-            return None;
-        }
-        Some(cur)
+        None
     }
 
     /// Attempt to claim unique mutable access (`strong == 1 && weak == 1 && !DFS_PIN &&
     /// in_drop == 0`), first removing any local dirty-buffer pin on this thread.
     /// Conservatively clears `ACYCLIC` before returning `true`.
+    #[inline]
     pub(crate) fn try_get_mut(&self, ptr: NonNull<GcHeader>, may_cycle: bool) -> bool {
         let Some(cur) = self.try_claim_unique(ptr, may_cycle) else {
             return false;
         };
         // Unique owner: nobody else has a strong, weak, or collector pointer.
         if may_cycle && (cur & ACYCLIC) != 0 {
-            self.counts.fetch_and(!ACYCLIC, Ordering::Relaxed);
+            self.counts.store(cur & !ACYCLIC, Ordering::Release);
         }
         true
     }
 
     /// Update the dynamic `ACYCLIC` bit when uniqueness was already proven by
-    /// `try_claim_unique`, issuing an atomic write only when the bit changes.
+    /// `try_claim_unique`, issuing a store only when the bit changes.
     #[inline]
     pub(crate) fn update_acyclic_unique(&self, cur: u64, acyclic: bool) {
-        let was_acyclic = (cur & ACYCLIC) != 0;
-        if acyclic && !was_acyclic {
-            self.counts.fetch_or(ACYCLIC, Ordering::Relaxed);
-        } else if !acyclic && was_acyclic {
-            self.counts.fetch_and(!ACYCLIC, Ordering::Relaxed);
+        let next = if acyclic { cur | ACYCLIC } else { cur & !ACYCLIC };
+        if next != cur {
+            self.counts.store(next, Ordering::Release);
         }
     }
 }

@@ -998,3 +998,62 @@ fn set_acyclic_and_api_parity() {
     assert!(matches!(slice[0], DynVal::Int(99)));
     assert!(matches!(slice_clone[0], DynVal::Int(1)));
 }
+
+#[test]
+fn with_mut_acyclic_preserves_and_clears_on_cyclic_or_panic() {
+    let mut g = Gc::new(DynVal::Int(1));
+    assert!(Gc::is_acyclic(&g));
+
+    // Unique mutation calling keep_acyclic preserves ACYCLIC.
+    {
+        let (v, guard) = unsafe { Gc::get_mut_acyclic(&mut g) }.unwrap();
+        let old = mem::replace(v, DynVal::Int(2));
+        assert!(matches!(old, DynVal::Int(1)));
+        guard.keep_acyclic();
+    }
+    assert!(Gc::is_acyclic(&g));
+
+    // Shared `get_mut_acyclic` returns None; `make_mut_acyclic` clones preserving ACYCLIC.
+    let snap = g.clone();
+    assert!(unsafe { Gc::get_mut_acyclic(&mut g) }.is_none());
+    {
+        let (v, guard) = unsafe { Gc::make_mut_acyclic(&mut g) };
+        *v = DynVal::Int(3);
+        guard.keep_acyclic();
+    }
+    assert!(Gc::is_acyclic(&g));
+    assert!(Gc::is_acyclic(&snap));
+    assert!(matches!(*g, DynVal::Int(3)));
+    assert!(matches!(*snap, DynVal::Int(2)));
+    drop(snap);
+
+    // Dropping the guard clears ACYCLIC so cycles through `g` collect.
+    let cell = Gc::new(GcRwLock::new(None));
+    {
+        let (v, _guard) = unsafe { Gc::make_mut_acyclic(&mut g) };
+        *v = DynVal::Cell(cell.clone());
+    }
+    assert!(!Gc::is_acyclic(&g));
+    *cell.write() = Some(DynVal::Pair(g.clone(), g.clone()));
+    let weak = Gc::downgrade(&g);
+    drop((cell, g));
+    collect();
+    assert!(weak.upgrade().is_none());
+
+    // Panic before keep_acyclic clears ACYCLIC even if cyclic value was written before panic.
+    let mut g2 = Gc::new(DynVal::Int(7));
+    assert!(Gc::is_acyclic(&g2));
+    let cell2 = Gc::new(GcRwLock::new(None));
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (v, _guard) = unsafe { Gc::make_mut_acyclic(&mut g2) };
+        *v = DynVal::Cell(cell2.clone());
+        panic!("mid-mutation panic");
+    }));
+    assert!(res.is_err());
+    assert!(!Gc::is_acyclic(&g2));
+    *cell2.write() = Some(DynVal::Pair(g2.clone(), g2.clone()));
+    let weak2 = Gc::downgrade(&g2);
+    drop((cell2, g2));
+    collect();
+    assert!(weak2.upgrade().is_none());
+}

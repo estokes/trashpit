@@ -2,7 +2,8 @@
 
 use crate::{
     collect::{BoxVTable, Visitor},
-    header::{GcHeader, drop_strong, release_weak},
+    header::{ACYCLIC, GcHeader, STRONG_ONE, WEAK_ONE, drop_strong, release_weak},
+    sync::Ordering as AtomicOrdering,
     trace::{Trace, TraceResult},
 };
 use std::{
@@ -204,6 +205,68 @@ impl<T: Trace + 'static> Gc<T> {
             this.header().update_acyclic_unique(cur, acyclic);
         }
     }
+
+    /// Return `(&mut T, AcyclicGuard)` iff `this` is uniquely owned, without
+    /// preemptively clearing the dynamic `ACYCLIC` flag.
+    ///
+    /// Dropping the returned [`AcyclicGuard`] (including on panic unwind)
+    /// clears `ACYCLIC`. Call [`AcyclicGuard::keep_acyclic`] after mutating to
+    /// preserve `ACYCLIC` with zero writes to the header.
+    ///
+    /// # Safety
+    /// - The returned [`AcyclicGuard`] must be dropped or passed to
+    ///   [`keep_acyclic`](AcyclicGuard::keep_acyclic) before `this` is dropped,
+    ///   cloned, or shared with another thread.
+    /// - Calling [`keep_acyclic`](AcyclicGuard::keep_acyclic) on an acyclic
+    ///   allocation requires that the mutated value remains acyclic.
+    #[inline]
+    pub unsafe fn get_mut_acyclic(this: &mut Self) -> Option<(&mut T, AcyclicGuard)> {
+        let cur = this.header().try_claim_unique(this.ptr.cast(), T::MAY_CYCLE)?;
+        let guard =
+            AcyclicGuard::new(this.ptr.cast(), cur, T::MAY_CYCLE && (cur & ACYCLIC) != 0);
+        let val = unsafe { &mut *(*this.ptr.as_ptr()).value.get().cast::<T>() };
+        Some((val, guard))
+    }
+}
+
+/// Unwind-safe guard returned by [`Gc::get_mut_acyclic`] and
+/// [`Gc::make_mut_acyclic`].
+///
+/// Clears the allocation's dynamic `ACYCLIC` flag on drop (including during a
+/// panic unwind) unless disarmed via [`keep_acyclic`](Self::keep_acyclic).
+pub struct AcyclicGuard {
+    header: Option<NonNull<GcHeader>>,
+    cur: u64,
+}
+
+impl AcyclicGuard {
+    #[inline(always)]
+    fn new(header: NonNull<GcHeader>, cur: u64, armed: bool) -> Self {
+        Self { header: if armed { Some(header) } else { None }, cur }
+    }
+
+    /// Disarm the guard, preserving the allocation's `ACYCLIC` flag with zero
+    /// writes to the header.
+    #[inline(always)]
+    pub fn keep_acyclic(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for AcyclicGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(header) = self.header {
+            #[cold]
+            #[inline(never)]
+            unsafe fn clear(header: NonNull<GcHeader>, cur: u64) {
+                unsafe {
+                    header.as_ref().counts.store(cur & !ACYCLIC, AtomicOrdering::Release);
+                }
+            }
+            unsafe { clear(header, self.cur) };
+        }
+    }
 }
 
 impl<T: Trace + Clone + Send + Sync + 'static> Gc<T> {
@@ -213,6 +276,35 @@ impl<T: Trace + Clone + Send + Sync + 'static> Gc<T> {
             *this = Self::new_with_acyclic((**this).clone(), !T::MAY_CYCLE);
         }
         unsafe { &mut *(*this.ptr.as_ptr()).value.get().cast::<T>() }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clone_unique_acyclic(this: &mut Self) -> u64 {
+        let acyclic = Self::is_acyclic(this);
+        *this = Self::new_with_acyclic((**this).clone(), acyclic);
+        STRONG_ONE | WEAK_ONE | if acyclic { ACYCLIC } else { 0 }
+    }
+
+    /// Copy-on-write mutation like [`make_mut`](Self::make_mut), preserving
+    /// `ACYCLIC` on both the unique fast path and the shared clone path.
+    ///
+    /// Dropping the returned [`AcyclicGuard`] (including on panic unwind)
+    /// clears `ACYCLIC`; call [`AcyclicGuard::keep_acyclic`] to preserve it
+    /// with zero writes to the header.
+    ///
+    /// # Safety
+    /// Same contract as [`get_mut_acyclic`](Self::get_mut_acyclic).
+    #[inline]
+    pub unsafe fn make_mut_acyclic(this: &mut Self) -> (&mut T, AcyclicGuard) {
+        let cur = match this.header().try_claim_unique(this.ptr.cast(), T::MAY_CYCLE) {
+            Some(cur) => cur,
+            None => Self::clone_unique_acyclic(this),
+        };
+        let guard =
+            AcyclicGuard::new(this.ptr.cast(), cur, T::MAY_CYCLE && (cur & ACYCLIC) != 0);
+        let val = unsafe { &mut *(*this.ptr.as_ptr()).value.get().cast::<T>() };
+        (val, guard)
     }
 }
 

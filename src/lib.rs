@@ -27,7 +27,7 @@ mod thin;
 mod trace;
 
 pub use collect::{Visitor, collect, set_collect_threshold};
-pub use gc::{Gc, WeakGc};
+pub use gc::{AcyclicGuard, Gc, WeakGc};
 pub use lock::{
     GcMutex, GcMutexGuard, GcOnceLock, GcRwLock, GcRwLockReadGuard, GcRwLockWriteGuard,
 };
