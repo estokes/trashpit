@@ -134,7 +134,7 @@ pub fn set_collect_threshold(drops: usize);
 
 ### Enforced `Trace` Discipline
 - **`#[derive(Trace)]`** (`trashpit-derive`, enabled by default via the `derive` feature): generates `MAY_CYCLE`, `is_acyclic`, and `trace` from all non-ignored fields, rejecting unions and any non-`Trace` field. Detects direct self-recursion automatically (`MAY_CYCLE = true` to avoid `E0391`); supports `#[trace(ignore)]` on fields/variants, `#[trace(cyclic)]` / `#[trace(acyclic)]`, `#[trace(bound = "...")]`, and `#[trace(crate = ...)]`.
-- Implemented for: `Gc`, `ThinGc`, `GcMutex`, `GcRwLock`, `GcOnceLock`, owned containers (`Box`, `Vec`, `Option`, `Result`, tuples, arrays, `HashMap`, `BTreeMap`, `AHashMap`, `AHashSet`, optional `SmallVec`/`ArrayVec`), and acyclic leaves (`bool`, integers, floats, `char`, `String`, optional `ArcStr`/`CompactString`/`Bytes`, `PhantomData`, etc., all with `MAY_CYCLE = false`).
+- Implemented for: `Gc`, `ThinGc`, `GcMutex`, `GcRwLock`, `GcOnceLock`, owned containers (`Box`, `Vec`, `Option`, `Result`, tuples, arrays, `HashMap`, `BTreeMap`, `AHashMap`, `AHashSet`, optional `IndexMap`/`IndexSet`/`SmallVec`/`ArrayVec`), and acyclic leaves (`bool`, integers, floats, `char`, `String`, optional `ArcStr`/`CompactString`/`Bytes`, `PhantomData`, etc., all with `MAY_CYCLE = false`).
 - Explicitly **NOT** implemented for uncooperative interior mutability (`std::sync::{Mutex, RwLock, OnceLock}`, `parking_lot::{Mutex, RwLock}`, `Cell`, `RefCell`) or uncooperative shared pointers (`std::sync::Arc`, `triomphe::Arc`, `std::rc::Rc`).
 - No `Gc::new_cyclic`: every cycle in safe Rust must pass through at least one cooperative lock.
 

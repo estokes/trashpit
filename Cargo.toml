@@ -27,6 +27,7 @@ arcstr = ["dep:arcstr"]
 arrayvec = ["dep:arrayvec"]
 bytes = ["dep:bytes"]
 compact_str = ["dep:compact_str"]
+indexmap = ["dep:indexmap"]
 smallvec = ["dep:smallvec"]
 
 [dependencies]
@@ -35,6 +36,7 @@ arcstr = { version = "1", optional = true }
 arrayvec = { version = "0.7", optional = true }
 bytes = { version = "1", optional = true }
 compact_str = { version = "0.9", optional = true }
+indexmap = { version = "2", optional = true }
 smallvec = { version = "1", optional = true }
 trashpit-derive = { version = "0.1.0", path = "trashpit-derive", optional = true }
 

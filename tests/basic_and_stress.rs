@@ -1104,3 +1104,96 @@ fn leaked_acyclic_guard_keeps_the_flag_and_only_leaks() {
     collect();
     assert_eq!(drops.load(Ordering::SeqCst), 1);
 }
+
+#[cfg(feature = "indexmap")]
+#[test]
+fn indexmap_and_indexset_trace_and_cycles_collect() {
+    use indexmap::{IndexMap, IndexSet};
+    use std::hash::{Hash, Hasher};
+
+    const {
+        assert!(!<IndexMap<u64, String> as Trace>::MAY_CYCLE);
+        assert!(!<IndexSet<u64> as Trace>::MAY_CYCLE);
+        assert!(<IndexMap<u64, DynVal> as Trace>::MAY_CYCLE);
+        assert!(<IndexMap<DynVal, u64> as Trace>::MAY_CYCLE);
+        assert!(<IndexSet<DynVal> as Trace>::MAY_CYCLE);
+    }
+
+    // Dynamic acyclicity tracks entries in IndexMap.
+    let mut m: IndexMap<i32, DynVal> = IndexMap::new();
+    m.insert(1, DynVal::Int(10));
+    let g_acyclic = Gc::new(m);
+    assert!(Gc::is_acyclic(&g_acyclic));
+
+    // Cycle through IndexMap values collects cleanly.
+    struct MapNode {
+        children: GcMutex<IndexMap<&'static str, Gc<MapNode>>>,
+        drops: StdArc<AtomicUsize>,
+    }
+    impl Drop for MapNode {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    unsafe impl Trace for MapNode {
+        fn trace(&self, v: &mut Visitor<'_>) -> TraceResult {
+            self.children.trace(v)
+        }
+    }
+
+    let drops = StdArc::new(AtomicUsize::new(0));
+    {
+        let a = Gc::new(MapNode {
+            children: GcMutex::new(IndexMap::new()),
+            drops: drops.clone(),
+        });
+        let b = Gc::new(MapNode {
+            children: GcMutex::new(IndexMap::new()),
+            drops: drops.clone(),
+        });
+        a.children.lock().insert("b", b.clone());
+        b.children.lock().insert("a", a.clone());
+    }
+    collect();
+    assert_eq!(drops.load(Ordering::SeqCst), 2);
+
+    // Cycle through IndexSet elements (and IndexMap keys) collects cleanly.
+    struct SetKey {
+        id: usize,
+        back: GcMutex<IndexSet<Gc<SetKey>>>,
+        drops: StdArc<AtomicUsize>,
+    }
+    impl PartialEq for SetKey {
+        fn eq(&self, other: &Self) -> bool {
+            self.id == other.id
+        }
+    }
+    impl Eq for SetKey {}
+    impl Hash for SetKey {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.id.hash(state);
+        }
+    }
+    impl Drop for SetKey {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    unsafe impl Trace for SetKey {
+        fn trace(&self, v: &mut Visitor<'_>) -> TraceResult {
+            self.back.trace(v)
+        }
+    }
+
+    let set_drops = StdArc::new(AtomicUsize::new(0));
+    {
+        let k = Gc::new(SetKey {
+            id: 1,
+            back: GcMutex::new(IndexSet::new()),
+            drops: set_drops.clone(),
+        });
+        k.back.lock().insert(k.clone());
+    }
+    collect();
+    assert_eq!(set_drops.load(Ordering::SeqCst), 1);
+}

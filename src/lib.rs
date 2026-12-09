@@ -102,6 +102,8 @@
 //!   `arrayvec::ArrayString`.
 //! - `bytes`: implements [`Trace`] for `bytes::Bytes` and `bytes::BytesMut`.
 //! - `compact_str`: implements [`Trace`] for `compact_str::CompactString`.
+//! - `indexmap`: implements [`Trace`] for `indexmap::IndexMap` and
+//!   `indexmap::IndexSet`.
 //! - `smallvec`: implements [`Trace`] for `smallvec::SmallVec`.
 
 #![warn(missing_docs)]

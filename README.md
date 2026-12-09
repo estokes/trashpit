@@ -159,6 +159,7 @@ and enums, failing to compile if any non-ignored field does not implement
 | `arrayvec` | no | `Trace` for `arrayvec::ArrayVec` and `arrayvec::ArrayString`. |
 | `bytes` | no | `Trace` for `bytes::Bytes` and `bytes::BytesMut`. |
 | `compact_str` | no | `Trace` for `compact_str::CompactString`. |
+| `indexmap` | no | `Trace` for `indexmap::IndexMap` and `indexmap::IndexSet`. |
 | `smallvec` | no | `Trace` for `smallvec::SmallVec`. |
 
 ## Things to Know

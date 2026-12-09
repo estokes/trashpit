@@ -29,8 +29,8 @@
 //!    do not route cycles through uncooperative shared pointers (`Arc`, `Rc`).
 //! 3. Only set `MAY_CYCLE = false` or return `is_acyclic() == true` when `self`
 //!    cannot transitively reach any cooperative lock.
-//! 4. The hasher of a `HashMap` or `HashSet` is not traced, so a custom
-//!    `BuildHasher` must not hold `Gc`/`ThinGc` handles.
+//! 4. The hasher of a `HashMap`, `HashSet`, `IndexMap`, or `IndexSet` is not
+//!    traced, so a custom `BuildHasher` must not hold `Gc`/`ThinGc` handles.
 
 use crate::collect::Visitor;
 use std::{
@@ -107,8 +107,8 @@ pub type TraceResult = Result<(), TraceAbort>;
 /// 3. Only set [`MAY_CYCLE`](Self::MAY_CYCLE) to `false` or return `true` from
 ///    [`is_acyclic`](Self::is_acyclic) when `self` cannot transitively reach
 ///    any cooperative lock.
-/// 4. The hasher of a `HashMap` or `HashSet` is not traced, so a custom
-///    `BuildHasher` must not hold `Gc`/`ThinGc` handles.
+/// 4. The hasher of a `HashMap`, `HashSet`, `IndexMap`, or `IndexSet` is not
+///    traced, so a custom `BuildHasher` must not hold `Gc`/`ThinGc` handles.
 pub unsafe trait Trace {
     /// Whether values of this type can ever transitively reach a cooperative lock.
     ///
@@ -488,3 +488,8 @@ impl_delegate_trace!(
 
 #[cfg(feature = "arrayvec")]
 impl_acyclic_leaf!(generic [const CAP: usize] for arrayvec::ArrayString<CAP>);
+
+#[cfg(feature = "indexmap")]
+impl_map_trace!([K: Trace, V: Trace, S] indexmap::IndexMap<K, V, S> => K, V);
+#[cfg(feature = "indexmap")]
+impl_iter_trace!([T: Trace, S] indexmap::IndexSet<T, S> => T);
