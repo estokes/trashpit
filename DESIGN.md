@@ -9,9 +9,66 @@ Designed as a clean drop-in foundation for:
 
 ---
 
-## 1. Compatibility Requirements
+## 1. Why `trashpit` Is Different
 
-### 1.1 `immutable-chunkmap` (`2.1.8`)
+Most Rust GC crates try to be drop-in collectors over arbitrary Rust interior mutability (`std::sync::Mutex`, `RefCell`, atomics) or recreate a managed-language tracing GC in Rust. Both approaches hit fundamental friction with Rust's ownership model:
+
+- **Arena / branded tracing GCs** (e.g. `gc-arena`) require threading mutation/rooting tokens and invariant lifetimes through every function signature, cannot store handles freely in ordinary structs or across threads, and stop mutators at safepoints.
+- **Root-tracking tracing GCs** (e.g. `rust-gc`, `boa_gc`, `shredder`) maintain external root counts or global handle tables. Every handle creation, clone, drop, or interior mutation has to synchronize with the root set; many are `!Send` (single-threaded), and most require a separate `Finalize` trait instead of ordinary Rust `Drop` because a dying object's destructor might dereference a peer that the collector has already freed.
+- **Concurrent reference-counting cycle collectors over arbitrary locks** (e.g. `dumpster::sync`, concurrent Bacon-Rajan) cannot tell when a mutator rewrites an edge inside a user lock and cannot safely break a cycle at a lock boundary. Because the lock does not cooperate with the collector, they must synchronize handle operations or collection against arbitrary concurrent mutations, cannot statically or dynamically distinguish acyclic subgraphs from cyclic ones (paying collector overhead on drops that cannot cycle), and must restrict or replace ordinary `Drop` when tearing down cycles directly.
+
+`trashpit` takes a different premise: **every cycle in safe Rust must pass through interior mutability, so `trashpit` requires all interior mutability over `Gc`/`ThinGc` to live inside its own cooperative locks (`GcMutex`, `GcRwLock`, `GcOnceLock`).** `Trace` is intentionally *not* implemented for `std::sync::{Mutex, RwLock, OnceLock}`, `parking_lot::{Mutex, RwLock}`, `Cell`, `RefCell`, `Arc`, or `Rc`, and there is no `Gc::new_cyclic`.
+
+That one constraint unlocks both higher performance and stronger safety guarantees across the entire design:
+
+### 1.1 Static and dynamic acyclicity fast paths (`Arc` speed for acyclic data)
+Because every safe cycle must contain at least one cooperative lock:
+- **Compile-time elimination (`Trace::MAY_CYCLE`)**: if a type cannot transitively reach a `GcMutex`, `GcRwLock`, or `GcOnceLock`, it *cannot* participate in a cycle in safe Rust. `#[derive(Trace)]` computes `const MAY_CYCLE: bool` from a type's fields; when `false`, `Gc::drop` and `ThinGc::drop` constant-fold to plain atomic reference counting with zero dirty-buffer writes, zero barriers, and zero collector involvement.
+- **Runtime elimination (`ACYCLIC` header bit)**: even for cyclic-capable sum types or persistent containers (`MAY_CYCLE == true`, such as a dynamic language `Value`, an AST/type enum, or `immutable-chunkmap`'s `gc::map::Map`), instances that currently reach no locks are marked `ACYCLIC = true` in bit 63 of `counts` and take the exact same lock-free `Arc` fast path on `Clone` and `Drop`. Copy-on-write containers can even mutate uniquely owned acyclic nodes with zero header writes via `Gc::{get,make}_mut_acyclic` and `AcyclicGuard<'a>`.
+
+### 1.2 Zero-overhead `Deref`, `Arc`-speed `Clone`, and no `SeqCst` fences
+Even on cyclic graphs (`MAY_CYCLE == true && !ACYCLIC`):
+- **`Deref`** is a plain pointer dereference: **0 atomics, 0 locks, 0 read barriers**.
+- **`Clone`** is a single `Relaxed` `fetch_add(STRONG_ONE)` — identical to `triomphe::Arc::clone`.
+- There is no global root table, no handle registration, and no `SeqCst` fence anywhere in the crate (every synchronization edge is pure release-acquire).
+
+### 1.3 Memory-safe cycle breaking with ordinary Rust `Drop` (no `Finalize`)
+Other GCs have to forbid or restrict `Drop` on cyclic types because freeing one node of a cycle leaves dangling pointers in its peers' destructors. Because every cycle in `trashpit` passes through at least one cooperative lock:
+- Once a cyclic subgraph `S` is proven unreachable, the collector **never** deallocates a `GcBox` directly out from under live references. Instead, it marks `S`'s cooperative locks cleared (`CLEARED_BIT` / `ONCE_CLEARED`), moves their payloads out, releases the collector lock, and drops those payloads normally.
+- Standard reference counting then tears down every allocation in `S` in valid Rust drop order, running ordinary `Drop` implementations with zero dangling pointers and zero double-frees.
+- If a custom `Drop` on a dying cycle tries to access a peer's already-cleared lock, `GcMutex`/`GcRwLock`/`GcOnceLock` detect the cleared bit deterministically: `lock`/`read`/`write` panic cleanly, and `lock_alive`/`read_alive`/`write_alive` return `None`. Even a malicious `Drop` that tries to resurrect a handle cannot cause UB.
+
+### 1.4 Provably race-free concurrent collection without stop-the-world pauses
+Because edge mutations only happen under a cooperative lock's write guard:
+- **Zero-extra-lock write barrier**: `GcMutexGuard::drop` and `GcRwLockWriteGuard::drop` stamp `write_epoch` *before* releasing the inner lock. Because the collector inspects the lock under `try_lock`/`try_read`/`try_write`, the lock itself provides the happens-before edge with no extra fence. `GcOnceLock` is monotonic (`EMPTY -> SET` only) and needs no write barrier at all.
+- **Hand-over-hand walk defense**: a mutator walking a cycle read-only without writing any lock still drops its previous handle (`strong: 2 -> 1`), firing `drop_strong_cyclic`'s `touched` stamp on the header (`AcqRel` CAS synchronized with `pin_for_dfs`).
+- **Two-pass static-subgraph validation (`DFS` -> tentative `DYING` -> `Validate`)**: the collector never blocks mutators and never takes a blocking lock on any user lock (only `try_lock`/`try_read`/`try_write`, never holding two user locks across a `Gc` edge). If a mutator touches any node or lock in a candidate subgraph — or even leaks a `GcRwLockReadGuard` — validation sees the change or contention, rolls back `DYING`, and leaves that subgraph alive for a later pass.
+- **Iterative, stack-safe collection**: DFS and validation run over flat CSR `Vec`s (`NodeInfo` + `edges`) rather than recursing on the Rust call stack, so arbitrarily deep cyclic rings collect in O(1) stack space.
+
+### 1.5 Compile-time enforcement and compact layout
+- **`#[derive(Trace)]` enforces the contract at compile time**: hiding a `Gc` inside a `std::sync::Mutex`, `parking_lot::RwLock`, `RefCell`, `Arc`, or `Rc` is a compile error rather than a silent leak or race.
+- **Pointer-sized handles with niche optimization**: `Gc<T>`, `WeakGc<T>`, `ThinGc<H, T>`, `WeakThinGc<H, T>`, and their `Option<_>` wrappers are all 8 bytes (matching `triomphe::Arc` and `ThinArc`), with all counts and flags packed into a 16-byte `GcHeader`. `GcOnceLock<T>` is 16 bytes (same as `std::sync::OnceLock`), and `GcMutex<T>` / `GcRwLock<T>` are 24 bytes for 8-byte payloads (`MaybeUninit<T>` + `CLEARED_BIT` avoids `Option<T>` discriminant bloat).
+
+### 1.6 Comparison with other Rust GC approaches
+
+| Property | Arena / branded GC (`gc-arena`) | Root-tracking tracing GC (`rust-gc`, `shredder`) | Concurrent RC over arbitrary locks (`dumpster::sync`) | **`trashpit`** |
+|---|---|---|---|---|
+| `Gc<T>` size | 1 word (tied to arena lifetime) | 1–2 words | 1–2 words | **1 word (8 B, niche-optimized)** |
+| `Deref` cost | Plain load (requires token) | Plain load or barrier | Plain load | **Plain load (0 atomics)** |
+| `Clone` cost | Cheap copy (within arena) | Root-count / table update | Atomic + collector sync | **Single `Relaxed` `fetch_add` (`Arc` speed)** |
+| Acyclic `Drop` cost | Deferred until GC cycle | Root-count update + GC | Collector slow path | **`Arc::drop` fast path (static & dynamic)** |
+| Multi-threaded (`Send + Sync`) | Single-threaded arena | Usually `!Send` (or global lock) | Yes | **Yes (concurrent, lock-free mutators)** |
+| Stop-the-world pauses | Yes (safepoints) | Yes | No | **No** |
+| Ordinary Rust `Drop` | No (`Finalize` / restricted) | No (`Finalize`) | Restricted (cyclic teardown) | **Yes (cycles broken cleanly at locks)** |
+| Arbitrary `Mutex`/`RefCell` | Allowed (within arena) | Custom `GcCell` / `GcMutex` | Allowed | **No — cooperative `GcMutex`/`GcRwLock`/`GcOnceLock` only** |
+
+The tradeoff is explicit and intentional: you must use `GcMutex`, `GcRwLock`, or `GcOnceLock` for mutable cyclic edges instead of `std::sync::Mutex` or `RefCell`. In exchange, you get `Arc`-sized handles, `Arc`-speed `Deref`/`Clone`/acyclic-`Drop`, ordinary Rust `Drop`, concurrent non-STW collection, and compile-time enforcement of the tracing invariant.
+
+---
+
+## 2. Compatibility Requirements
+
+### 2.1 `immutable-chunkmap` (`2.1.8`)
 
 Only two files touch `Arc`/`Weak`: `src/avl.rs` and `src/chunk.rs`. Exact surface used:
 
@@ -34,14 +91,14 @@ Four subtle `immutable-chunkmap` requirements:
 3. **`pool` recycling + `Gc::get_mut`**: `Drop` for `Node`/`Chunk` under `feature = "pool"` calls `get_mut` to recycle unique allocations into `poolshark`. `Gc::get_mut` first removes the box's entry if it is among the newest 64 in the current thread's dirty buffer (`weak: 2 -> 1`), so clone, drop, recycle succeeds for cyclic values, and conservatively clears `ACYCLIC` before returning `&mut T`. An older entry, or one a collection on any thread has taken, makes it return `None` until that entry is collected.
 4. **`no_std`**: `immutable-chunkmap`'s `gc` feature may require `std` (like its `pool` and `rayon` features).
 
-### 1.2 `netidx-value` & `graphix-types`
+### 2.2 `netidx-value` & `graphix-types`
 
 - **`ThinGc<H, T>`** (matching `triomphe::ThinArc<H, T>`): single 8-byte `NonNull` pointer with `HeaderSlice<H, [T]>` inline after the 16-byte `GcHeader`. Preserves `size_of::<Value>() == 16` for `ValArray` (`ThinGc<(), Value>`), and lets `Type::Set`/`Tuple`/`Variant`/`Abstract` use thin 8-byte pointers.
 - **`Abstract`**: `AbstractInner` lives in `Gc<AbstractInner>`, with `AbstractVtable` taking a single concrete `fn(&Abstract, &mut Visitor<'_>) -> TraceResult` (enabled by `Visitor<'_>` being non-generic).
 
 ---
 
-## 2. Public API Surface
+## 3. Public API Surface
 
 ```rust
 pub unsafe trait Trace {
@@ -86,9 +143,9 @@ pub fn set_collect_threshold(drops: usize);
 
 ---
 
-## 3. Memory Layout & Bit Packing
+## 4. Memory Layout & Bit Packing
 
-### 3.1 `GcHeader` (16 bytes, 8-byte aligned)
+### 4.1 `GcHeader` (16 bytes, 8-byte aligned)
 
 ```rust
 #[repr(C)]
@@ -111,18 +168,18 @@ Bit layout of `counts: AtomicU64`:
 | `62` | 1 | `DYING` | Set by collector during tentative/committed teardown; blocks `WeakGc::upgrade` |
 | `63` | 1 | `ACYCLIC` | Static (`!T::MAY_CYCLE`) or dynamic (`value.is_acyclic()`); enables pure-`Arc` fast path |
 
-### 3.2 `ThinGcBox` Layout
+### 4.2 `ThinGcBox` Layout
 
 `HeaderSlice<H, T: ?Sized>` is `#[repr(C)]` (`pub header: H`, private `length: usize` with `len()`, `pub slice: T`), wrapped inside `#[repr(C)] struct ThinGcBox<H, T: ?Sized> { gc: GcHeader, data: HeaderSlice<H, T> }`. Allocation layout computes `HeaderSlice<H, [T]>` first (`pad_to_align`) and extends `Layout::new::<GcHeader>()` with it so nested alignment padding for high-alignment `H` or `T` matches Rust's `#[repr(C)]` layout identically. `ThinGc` stores the raw base pointer `NonNull<u8>` (full allocation provenance).
 
-### 3.3 Cooperative Lock Layout
+### 4.3 Cooperative Lock Layout
 
 - `GcMutex<T>` and `GcRwLock<T>` (24 B for 8-byte payloads) wrap `Mutex<MaybeUninit<T>>` / `RwLock<MaybeUninit<T>>` alongside `write_epoch: AtomicU64`, using bit 63 (`CLEARED_BIT`) of `write_epoch` to record cleared state without wrapping `T` in `Option<T>`.
 - `GcOnceLock<T>` (16 B for 8-byte payloads, identical to `std::sync::OnceLock`) stores `state: AtomicU8` (1 B), `init_lock: Mutex<()>` (1 B), and `value: UnsafeCell<MaybeUninit<T>>`. Because a write-once cell is monotonic (`EMPTY -> SET` only), it needs no `write_epoch`.
 
 ---
 
-## 4. Concurrency & Soundness Protocol
+## 5. Concurrency & Soundness Protocol
 
 All collector/mutator synchronization uses pure C++20 release-acquire ordering (no `SeqCst` fences anywhere in the crate).
 
