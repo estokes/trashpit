@@ -3,10 +3,28 @@
   "repository": "/home/eric/proj/trashpit",
   "files": {
     ".gitignore": {
-      "reviewed_at": "f4486d2423ca0e87a28aef856e56f6221dcf25a3"
+      "reviewed_at": "4168f7acf78a334ee44a12e2f558b53ecb340c7f"
     },
     "Cargo.toml": {
-      "reviewed_at": "f4486d2423ca0e87a28aef856e56f6221dcf25a3"
+      "reviewed_at": "4168f7acf78a334ee44a12e2f558b53ecb340c7f"
+    },
+    "DESIGN.md": {
+      "reviewed_at": "4168f7acf78a334ee44a12e2f558b53ecb340c7f"
+    },
+    "LICENSE-APACHE": {
+      "reviewed_at": "4168f7acf78a334ee44a12e2f558b53ecb340c7f"
+    },
+    "LICENSE-MIT": {
+      "reviewed_at": "4168f7acf78a334ee44a12e2f558b53ecb340c7f"
+    },
+    "README.md": {
+      "reviewed_at": "4168f7acf78a334ee44a12e2f558b53ecb340c7f"
+    },
+    "rustfmt.toml": {
+      "reviewed_at": "4168f7acf78a334ee44a12e2f558b53ecb340c7f"
+    },
+    "src/lib.rs": {
+      "reviewed_at": "4168f7acf78a334ee44a12e2f558b53ecb340c7f"
     }
   }
 }
