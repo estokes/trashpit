@@ -685,6 +685,27 @@ fn collect_inner(auto: bool) {
     let wait_before: Option<u64>;
 
     {
+        // CR claude for eric: [bug/high] Automatic collection has no back-pressure,
+        // so garbage grows without bound once two or more threads make it faster
+        // than one thread can collect it. A thread that is due a collection and
+        // finds `COLLECTING` taken returns here and keeps running; nothing slows
+        // it down, and each collection is longer than the one before. Measured
+        // with two threads making self-cycles flat out for 4 s on katana: 12M and
+        // 24M cycles waiting at the end, and no cycle of one thread collected for
+        // 2.5-3.3 s. One thread alone stays at 8,192 waiting. With the blocking
+        // lock that tc-05 replaced (d613fa8, ryouko), two and eight threads each
+        // stayed at 8,192, at 4.6-5.5M cycles/s in total against 10-14M now.
+        // `needs_drain` and `MAX_SKIP_EPOCHS` do not change this: they decide
+        // whose buffer a collection drains, not whether the other threads wait. A
+        // change that worked in a scratch copy: count in `LocalBuffer` the
+        // collections this thread was due and lost since its buffer was last
+        // drained, and on the second in a row take `COLLECTING.lock()` instead of
+        // returning (never on the thread that holds it). That kept two and eight
+        // hot threads under 40k waiting cycles each with no stall over 50 ms, and
+        // the suite passes. The limit trades a bounded wait inside `drop` against
+        // memory. probe: `cargo test --release --test review_probes -- --ignored`
+        // (`garbage_from_two_busy_threads_stays_bounded`) fails with 17-18M cycles
+        // waiting after 2 s on ryouko, and passes with that change. (tc-17)
         let mut collecting_guard = if auto {
             let Some(g) = COLLECTING.try_lock() else {
                 return;
@@ -1368,24 +1389,45 @@ mod test_hooks {
         };
 
         // Rounds 0..MAX_SKIP_EPOCHS advance `COLLECT_EPOCH` while `worker` stamps
-        // `last_push_epoch = cur_epoch` before each auto-collect; by round
-        // `MAX_SKIP_EPOCHS` (once `cur_epoch - last_drain_epoch >= MAX_SKIP_EPOCHS`),
+        // `last_push_epoch = cur_epoch` before each auto-collect. The active
+        // buffer is left alone until round `MAX_SKIP_EPOCHS` (once
+        // `cur_epoch - last_drain_epoch >= MAX_SKIP_EPOCHS`), when
         // `drain_local_buffers` must drain `worker`.
-        for _ in 0..=MAX_SKIP_EPOCHS {
+        let trickle_round = || {
             step_tx.send(1).unwrap();
             ack_rx.recv().unwrap();
             make_cycle(&a_drops);
             collect_inner(true);
+            b_drops.load(Ordering::SeqCst)
+        };
+        for round in 0..MAX_SKIP_EPOCHS {
+            assert_eq!(
+                trickle_round(),
+                0,
+                "round {round}: an active foreign buffer was drained early"
+            );
         }
+        let drained = (MAX_SKIP_EPOCHS + 1) as usize;
         assert_eq!(
-            b_drops.load(Ordering::SeqCst),
-            (MAX_SKIP_EPOCHS + 1) as usize,
+            trickle_round(),
+            drained,
             "active trickle foreign buffer was starved past MAX_SKIP_EPOCHS"
         );
+        // That drain restarts the count: the buffer is left alone again.
+        for round in 1..MAX_SKIP_EPOCHS {
+            assert_eq!(
+                trickle_round(),
+                drained,
+                "round {round} after a drain: the buffer was drained again early"
+            );
+        }
 
         // 2. Hot foreign thread that fills a threshold batch while `COLLECTING`
         // is busy (so its own `try_lock()` fails) sets `needs_drain` and is
-        // drained on the very next auto-collection in the same epoch.
+        // drained on the very next auto-collection in the same epoch. The
+        // explicit collection first drains `worker`, so `MAX_SKIP_EPOCHS` cannot
+        // be what forces that drain.
+        collect();
         b_drops.store(0, Ordering::SeqCst);
         set_collect_threshold(8);
         {
@@ -1399,6 +1441,18 @@ mod test_hooks {
             8,
             "saturated foreign buffer with needs_drain was not drained"
         );
+        // The drain cleared `needs_drain`: the buffer is left alone again.
+        assert_eq!(trickle_round(), 8, "needs_drain outlived the drain it asked for");
+
+        // 3. Once `worker` has been idle for a full epoch, the next automatic
+        // collection drains it without waiting for `MAX_SKIP_EPOCHS`.
+        let idle_round = || {
+            make_cycle(&a_drops);
+            collect_inner(true);
+            b_drops.load(Ordering::SeqCst)
+        };
+        assert_eq!(idle_round(), 8, "a buffer pushed to last epoch counts as active");
+        assert_eq!(idle_round(), 9, "an idle foreign buffer was not drained");
 
         drop(step_tx);
         worker.join().unwrap();
