@@ -3,37 +3,43 @@
   "repository": "/home/eric/proj/trashpit",
   "files": {
     ".gitignore": {
-      "reviewed_at": "bd34526f870f208c7e59c74ba2af3d8226019c60"
+      "reviewed_at": "7dfb4ad73b0ec5720ab447e0fe18ac2fe66afc63"
     },
     "Cargo.toml": {
-      "reviewed_at": "bd34526f870f208c7e59c74ba2af3d8226019c60"
+      "reviewed_at": "7dfb4ad73b0ec5720ab447e0fe18ac2fe66afc63"
     },
     "DESIGN.md": {
-      "reviewed_at": "bd34526f870f208c7e59c74ba2af3d8226019c60"
+      "reviewed_at": "7dfb4ad73b0ec5720ab447e0fe18ac2fe66afc63"
     },
     "LICENSE-APACHE": {
-      "reviewed_at": "bd34526f870f208c7e59c74ba2af3d8226019c60"
+      "reviewed_at": "7dfb4ad73b0ec5720ab447e0fe18ac2fe66afc63"
     },
     "LICENSE-MIT": {
-      "reviewed_at": "bd34526f870f208c7e59c74ba2af3d8226019c60"
+      "reviewed_at": "7dfb4ad73b0ec5720ab447e0fe18ac2fe66afc63"
     },
     "README.md": {
-      "reviewed_at": "bd34526f870f208c7e59c74ba2af3d8226019c60"
+      "reviewed_at": "7dfb4ad73b0ec5720ab447e0fe18ac2fe66afc63"
     },
     "rustfmt.toml": {
-      "reviewed_at": "bd34526f870f208c7e59c74ba2af3d8226019c60"
+      "reviewed_at": "7dfb4ad73b0ec5720ab447e0fe18ac2fe66afc63"
+    },
+    "src/collect.rs": {
+      "reviewed_at": "7dfb4ad73b0ec5720ab447e0fe18ac2fe66afc63"
+    },
+    "src/gc.rs": {
+      "reviewed_at": "7dfb4ad73b0ec5720ab447e0fe18ac2fe66afc63"
     },
     "src/header.rs": {
-      "reviewed_at": "bd34526f870f208c7e59c74ba2af3d8226019c60"
+      "reviewed_at": "7dfb4ad73b0ec5720ab447e0fe18ac2fe66afc63"
     },
     "src/lib.rs": {
       "reviewed_at": "bd34526f870f208c7e59c74ba2af3d8226019c60"
     },
     "trashpit-derive/Cargo.toml": {
-      "reviewed_at": "bd34526f870f208c7e59c74ba2af3d8226019c60"
+      "reviewed_at": "7dfb4ad73b0ec5720ab447e0fe18ac2fe66afc63"
     },
     "trashpit-derive/src/lib.rs": {
-      "reviewed_at": "bd34526f870f208c7e59c74ba2af3d8226019c60"
+      "reviewed_at": "7dfb4ad73b0ec5720ab447e0fe18ac2fe66afc63"
     }
   }
 }

@@ -14,7 +14,7 @@ use std::{
     hash::{Hash, Hasher},
     iter,
     marker::PhantomData,
-    mem,
+    mem::{self, MaybeUninit},
     ops::{Deref, Index},
     ptr::{self, NonNull},
     slice::{self, SliceIndex},
@@ -487,7 +487,73 @@ impl<T: Trace + Send + Sync + 'static, const N: usize> From<[T; N]> for ThinGc<(
 impl<T: Trace + Send + Sync + 'static> FromIterator<T> for ThinGc<(), T> {
     #[inline]
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
-        let v: Vec<T> = iter.into_iter().collect();
+        const INLINE: usize = 8;
+        let mut iter = iter.into_iter();
+        if size_of::<T>() <= 96 {
+            struct InlineBuf<T> {
+                buf: [MaybeUninit<T>; INLINE],
+                pos: usize,
+                len: usize,
+            }
+
+            impl<T> Drop for InlineBuf<T> {
+                fn drop(&mut self) {
+                    unsafe {
+                        let ptr = self.buf.as_mut_ptr().cast::<T>().add(self.pos);
+                        ptr::drop_in_place(ptr::slice_from_raw_parts_mut(
+                            ptr,
+                            self.len - self.pos,
+                        ));
+                    }
+                }
+            }
+
+            impl<T> Iterator for InlineBuf<T> {
+                type Item = T;
+
+                #[inline]
+                fn next(&mut self) -> Option<T> {
+                    if self.pos < self.len {
+                        let item = unsafe { self.buf[self.pos].assume_init_read() };
+                        self.pos += 1;
+                        Some(item)
+                    } else {
+                        None
+                    }
+                }
+
+                #[inline]
+                fn size_hint(&self) -> (usize, Option<usize>) {
+                    let rem = self.len - self.pos;
+                    (rem, Some(rem))
+                }
+            }
+
+            impl<T> ExactSizeIterator for InlineBuf<T> {}
+
+            let mut inline = InlineBuf {
+                buf: [const { MaybeUninit::uninit() }; INLINE],
+                pos: 0,
+                len: 0,
+            };
+            while inline.len < INLINE {
+                let Some(item) = iter.next() else {
+                    return Self::from_header_and_iter((), inline);
+                };
+                inline.buf[inline.len].write(item);
+                inline.len += 1;
+            }
+            let Some(extra) = iter.next() else {
+                return Self::from_header_and_iter((), inline);
+            };
+            let (lo, _) = iter.size_hint();
+            let mut v = Vec::with_capacity(INLINE.saturating_add(1).saturating_add(lo));
+            v.extend(inline);
+            v.push(extra);
+            v.extend(iter);
+            return Self::from(v);
+        }
+        let v: Vec<T> = iter.collect();
         Self::from(v)
     }
 }
