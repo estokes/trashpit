@@ -79,34 +79,34 @@ unsafe impl Trace for Ring {
     }
 }
 
-/// Drop barrier (`touched` stamp when `DFS_PIN` is set): a mutator walks its
-/// sole external handle read-only around a 2-node ring (`A <-> B`) while
-/// `collect()` runs. No lock is written; the `DFS_PIN == 0` fast path may
-/// drop a node before the collector pins it, and the slow path must fire once
-/// the walk drops a node that `pin_for_dfs` has pinned.
+/// Drop barrier (`touched` stamp on a drop that leaves a box holding
+/// `DFS_PIN`): a mutator walks its sole external handle read-only around a
+/// 2-node ring (`A <-> B`) while `collect()` runs, and no lock is written. Only
+/// `B` is queued, so the collector pins `B` before `A`; three hops are the
+/// fewest that let every count check see `strong == observed` while the
+/// mutator still holds a handle. Fails if the stamp is removed, or if the
+/// first-drop (`!DIRTY`) path of `drop_strong_cyclic` stops checking `DFS_PIN`.
 #[test]
-fn loom_drop_barrier_hand_over_hand_2_node() {
+fn loom_drop_barrier_hand_over_hand() {
     let mut b = Builder::new();
     if b.preemption_bound.is_none() {
-        b.preemption_bound = Some(2);
+        b.preemption_bound = Some(3);
     }
     b.check(|| {
         let a = Gc::new(Ring { next: GcRwLock::new(None) });
         let b_node = Gc::new(Ring { next: GcRwLock::new(None) });
         *a.next.write() = Some(b_node.clone());
         *b_node.next.write() = Some(a.clone());
-        // Queue `b_node` as dirty so `collect()` traces `B -> A` while `a` is
-        // held externally. Also dirty `a` once so the already-dirty fast path
-        // is exercised under loom.
-        drop(a.clone());
         drop(b_node);
 
         let mutator = thread::spawn(move || {
-            let next = a.next.read().as_ref().unwrap().clone();
-            drop(a);
-            let back = next.next.read().as_ref().unwrap().clone();
-            drop(next);
-            back
+            let mut cur = a;
+            for _ in 0..3 {
+                let next = cur.next.read().as_ref().unwrap().clone();
+                drop(cur);
+                cur = next;
+            }
+            cur
         });
 
         collect();
@@ -120,43 +120,6 @@ fn loom_drop_barrier_hand_over_hand_2_node() {
             .clone();
         assert!(peer.next.read_alive().is_some(), "peer's reachable lock was cleared");
         drop(peer);
-        drop(live);
-        collect();
-    });
-}
-
-/// Hand-over-hand walk over a 3-node ring (`A -> B -> C -> A`) while
-/// `collect()` runs, exercising the `DFS_PIN == 0` fast path across multiple
-/// unpinned hops before returning to a pinned node.
-#[test]
-fn loom_drop_barrier_hand_over_hand_3_node() {
-    let mut b = Builder::new();
-    if b.preemption_bound.is_none() {
-        b.preemption_bound = Some(2);
-    }
-    b.check(|| {
-        let a = Gc::new(Ring { next: GcRwLock::new(None) });
-        let b_node = Gc::new(Ring { next: GcRwLock::new(None) });
-        let c = Gc::new(Ring { next: GcRwLock::new(None) });
-        *a.next.write() = Some(b_node.clone());
-        *b_node.next.write() = Some(c.clone());
-        *c.next.write() = Some(a.clone());
-        drop(b_node);
-        drop(c);
-
-        let mutator = thread::spawn(move || {
-            let n1 = a.next.read().as_ref().unwrap().clone();
-            drop(a);
-            let n2 = n1.next.read().as_ref().unwrap().clone();
-            drop(n1);
-            let n3 = n2.next.read().as_ref().unwrap().clone();
-            drop(n2);
-            n3
-        });
-
-        collect();
-        let live = mutator.join().unwrap();
-        assert!(live.next.read_alive().is_some(), "a reachable lock was cleared");
         drop(live);
         collect();
     });

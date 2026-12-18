@@ -159,10 +159,8 @@ impl GcHeader {
         let Some(cur) = self.try_claim_unique(ptr, may_cycle) else {
             return false;
         };
-        // Unique owner: nobody else has a strong or collector pointer.
-        if may_cycle && (cur & ACYCLIC) != 0 {
-            self.touched.store(current_epoch(), Ordering::Relaxed);
-            self.counts.store(cur & !ACYCLIC, Ordering::Release);
+        if may_cycle {
+            self.update_acyclic_unique(cur, false);
         }
         true
     }
@@ -194,16 +192,8 @@ pub(crate) unsafe fn drop_strong(
 ) {
     let header = unsafe { ptr.as_ref() };
 
-    if !may_cycle {
-        let prev = header.counts.fetch_sub(STRONG_ONE, Ordering::Release);
-        debug_assert!(strong_of(prev) >= 1);
-        if strong_of(prev) == 1 {
-            unsafe { drop_last_strong_acyclic(ptr, prev, vtable) };
-        }
-        return;
-    }
-
-    let cur = header.counts.load(Ordering::Relaxed);
+    // A box of a type that cannot cycle always has `ACYCLIC` set.
+    let mut cur = if may_cycle { header.counts.load(Ordering::Relaxed) } else { ACYCLIC };
     if (cur & ACYCLIC) != 0 {
         let prev = header.counts.fetch_sub(STRONG_ONE, Ordering::Release);
         debug_assert!(strong_of(prev) >= 1);
@@ -213,25 +203,33 @@ pub(crate) unsafe fn drop_strong(
         return;
     }
 
-    // Non-last drop of an already-queued or dying box while no collector holds
-    // `DFS_PIN`: one `Release` CAS, zero `IN_DROP`/`touched`/TLS traffic.
-    if strong_of(cur) > 1
-        && (cur & DFS_PIN) == 0
-        && (cur & (DIRTY | DYING)) != 0
-        && header
-            .counts
-            .compare_exchange_weak(
-                cur,
-                cur - STRONG_ONE,
-                Ordering::Release,
-                Ordering::Relaxed,
-            )
-            .is_ok()
-    {
-        return;
+    if strong_of(cur) > 1 && is_bare_decrement(cur) {
+        match header.counts.compare_exchange_weak(
+            cur,
+            cur - STRONG_ONE,
+            Ordering::Release,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return,
+            Err(next) => cur = next,
+        }
     }
 
     unsafe { drop_strong_cyclic(ptr, cur, vtable) };
+}
+
+// A non-final drop of a box that is not `DYING` stamps `touched` only when the
+// box holds `DFS_PIN`. A drop that skips the stamp must find `DFS_PIN` clear in
+// the value its CAS replaces, and that CAS must be `Release`: the drop then
+// comes before the box's next `pin_for_dfs` in the modification order of
+// `counts`, which counts it and acquires it, so the collector's later loads
+// also see every clone the dropping thread made first.
+
+/// Whether a non-final drop of a box with counts `cur` only decrements
+/// `strong`: the box is dying, or is already queued and not pinned.
+#[inline(always)]
+const fn is_bare_decrement(cur: u64) -> bool {
+    (cur & DYING) != 0 || (cur & (DFS_PIN | DIRTY)) == DIRTY
 }
 
 struct DeallocOnDrop {
@@ -352,9 +350,7 @@ unsafe fn drop_strong_cyclic(
             }
         }
 
-        // Sentenced to Phase 3 teardown, or already queued while no collector
-        // holds `DFS_PIN`: decrement `strong` in one `Release` CAS.
-        if (cur & DYING) != 0 || ((cur & DFS_PIN) == 0 && (cur & DIRTY) != 0) {
+        if is_bare_decrement(cur) {
             match header.counts.compare_exchange_weak(
                 cur,
                 cur - STRONG_ONE,
@@ -369,9 +365,8 @@ unsafe fn drop_strong_cyclic(
             }
         }
 
-        // First non-last drop (`!DIRTY`) while no collector holds `DFS_PIN`:
-        // atomically decrement `strong` and claim `DIRTY` + `PIN_ONE`, then
-        // enqueue without raising `IN_DROP_ONE` or stamping `touched`.
+        // First drop of an unpinned box: the decrement also claims `DIRTY` and
+        // the queue's `PIN_ONE`.
         if (cur & DFS_PIN) == 0 {
             debug_assert!(pin_of(cur) < MAX_PIN);
             let next = (cur - STRONG_ONE + PIN_ONE) | DIRTY;
@@ -392,9 +387,7 @@ unsafe fn drop_strong_cyclic(
             }
         }
 
-        // `s > 1` with `DFS_PIN` set: a collection is actively scanning or
-        // validating this box, so raise `IN_DROP_ONE` + `PIN_ONE`, synchronize
-        // with `pin_for_dfs` via `AcqRel`, and stamp `touched`.
+        // `s > 1` with `DFS_PIN` set.
         if in_drop_of(cur) == MAX_IN_DROP {
             yield_now();
             cur = header.counts.load(Ordering::Relaxed);

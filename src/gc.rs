@@ -3,7 +3,6 @@
 use crate::{
     collect::{BoxVTable, Visitor},
     header::{ACYCLIC, GcHeader, PIN_ONE, STRONG_ONE, drop_strong},
-    sync::Ordering as AtomicOrdering,
     trace::{Trace, TraceResult},
 };
 use std::{
@@ -272,9 +271,7 @@ impl Drop for AcyclicGuard<'_> {
             #[cold]
             #[inline(never)]
             unsafe fn clear(header: NonNull<GcHeader>, cur: u64) {
-                unsafe {
-                    header.as_ref().counts.store(cur & !ACYCLIC, AtomicOrdering::Release);
-                }
+                unsafe { header.as_ref() }.update_acyclic_unique(cur, false);
             }
             unsafe { clear(header, self.cur) };
         }

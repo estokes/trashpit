@@ -489,7 +489,7 @@ impl<T: Trace + Send + Sync + 'static> FromIterator<T> for ThinGc<(), T> {
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
         const INLINE: usize = 8;
         let mut iter = iter.into_iter();
-        if size_of::<T>() <= 96 {
+        if iter.size_hint().0 <= INLINE && size_of::<T>() <= 96 {
             struct InlineBuf<T> {
                 buf: [MaybeUninit<T>; INLINE],
                 pos: usize,

@@ -1216,30 +1216,37 @@ fn thin_gc_from_iter_inline_spill_and_panic_safety() {
         }
     }
 
-    // Lengths across the inline threshold (0, 1, 7, 8, 9, 20), including a
-    // non-ExactSizeIterator (`filter`).
+    // Lengths across the inline threshold (0, 1, 7, 8, 9, 20), with the length
+    // hidden (`filter`, through the inline buffer) and known (straight to a
+    // `Vec` past the threshold).
     for len in [0, 1, 7, 8, 9, 20] {
-        let drops = StdArc::new(AtomicUsize::new(0));
-        let slice: GcSlice<DropItem> = (0..len)
-            .filter(|_| true)
-            .map(|val| DropItem { val, drops: drops.clone() })
-            .collect();
-        assert_eq!(slice.len(), len);
-        for (i, item) in slice.slice().iter().enumerate() {
-            assert_eq!(item.val, i);
+        for known_len in [false, true] {
+            let drops = StdArc::new(AtomicUsize::new(0));
+            let items = (0..len).map(|val| DropItem { val, drops: drops.clone() });
+            let slice: GcSlice<DropItem> = if known_len {
+                items.collect()
+            } else {
+                items.filter(|_| true).collect()
+            };
+            assert_eq!(slice.len(), len);
+            for (i, item) in slice.slice().iter().enumerate() {
+                assert_eq!(item.val, i);
+            }
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+            drop(slice);
+            assert_eq!(drops.load(Ordering::SeqCst), len);
         }
-        assert_eq!(drops.load(Ordering::SeqCst), 0);
-        drop(slice);
-        assert_eq!(drops.load(Ordering::SeqCst), len);
     }
 
     // Panic while filling the inline buffer and while spilling to `Vec`:
-    // every already-yielded item must be dropped exactly once.
+    // every already-yielded item must be dropped exactly once. `filter` hides
+    // the length, which sends the iterator through the inline buffer.
     for panic_at in [0, 3, 8, 12] {
         let drops = StdArc::new(AtomicUsize::new(0));
         let d = drops.clone();
         let res = panic::catch_unwind(AssertUnwindSafe(move || {
             let _: GcSlice<DropItem> = (0..20)
+                .filter(|_| true)
                 .map(|i| {
                     if i == panic_at {
                         panic!("boom at {i}");

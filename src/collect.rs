@@ -1179,15 +1179,24 @@ mod test_hooks {
         }
     }
 
-    /// (tc-03) Deterministic pin for the drop write barrier (`touched` stamp in
-    /// `drop_strong_cyclic`): a mutator walks its sole external handle around a
-    /// 2-node cycle (`A <-> B`) between DFS visits and before each per-node
-    /// validation check so every single count check sees `strong == 1 == observed`
-    /// and no cooperative lock is ever written. Without the drop barrier, the
-    /// collector clears both locks while the mutator still holds a live handle.
     #[cfg(not(loom))]
-    #[test]
-    fn drop_barrier_stops_hand_over_hand_walk() {
+    enum WalkStep {
+        Requeue,
+        Hop,
+    }
+
+    /// A mutator walks its sole external handle around a 2-node cycle
+    /// (`A <-> B`) between DFS visits and before each per-node validation check,
+    /// so every count check sees `strong == 1 == observed` and no cooperative
+    /// lock is ever written. Each hop drops the handle it leaves; the first
+    /// leaves `A` before `pin_for_dfs` reaches it, the other two leave a box
+    /// that holds `DFS_PIN`.
+    ///
+    /// With `requeue_first`, an unrelated box is scanned first and the mutator
+    /// then drops a spare handle to `A` and to `B`, so both are `DIRTY` again
+    /// by the time they are pinned and every hop drops an already-queued box.
+    #[cfg(not(loom))]
+    fn walk_ring_during_collect(requeue_first: bool) {
         let _serial = serialize_hook_tests();
         set_collect_threshold(usize::MAX);
         // Drain any unrelated dirty entries so `candidates` is strictly `[B, A]`.
@@ -1198,34 +1207,52 @@ mod test_hooks {
         *a.next.write() = Some(b.clone());
         *b.next.write() = Some(a.clone());
 
-        // Drop `b` so `B` is queued first (`B.strong == 1`, `A.strong == 2`).
+        // Queued ahead of `B`, and still held, so it is scanned first and is
+        // never a candidate.
+        let lead = requeue_first.then(|| {
+            let lead = Gc::new(RingNode { next: GcRwLock::new(None) });
+            drop(lead.clone());
+            lead
+        });
+        let first_ring_node = usize::from(requeue_first);
+
+        // Drop `b` so `B` is queued before `A` (`B.strong == 1`, `A.strong == 2`).
         drop(b);
 
-        let (step_tx, step_rx) = mpsc::channel::<()>();
+        let (step_tx, step_rx) = mpsc::channel::<WalkStep>();
         let (ack_tx, ack_rx) = mpsc::channel::<()>();
 
         let mutator = thread::spawn(move || {
             let mut cur = a;
-            while step_rx.recv().is_ok() {
-                // Read-only walk to the peer (no write barrier fired!), then drop
-                // the previous handle (`strong 2 -> 1`, firing only the drop barrier).
-                let next = cur.next.read().as_ref().unwrap().clone();
-                drop(cur);
-                cur = next;
+            while let Ok(step) = step_rx.recv() {
+                match step {
+                    WalkStep::Requeue => {
+                        drop(cur.clone());
+                        drop(cur.next.read().as_ref().unwrap().clone());
+                    }
+                    WalkStep::Hop => {
+                        let next = cur.next.read().as_ref().unwrap().clone();
+                        drop(cur);
+                        cur = next;
+                    }
+                }
                 ack_tx.send(()).unwrap();
             }
             cur
         });
 
         with_hook(
-            move |pt| match pt {
-                CollectPoint::AfterDfsNode(0)
-                | CollectPoint::BeforeValidate(0)
-                | CollectPoint::BeforeValidate(1) => {
-                    step_tx.send(()).unwrap();
-                    ack_rx.recv().unwrap();
-                }
-                _ => {}
+            move |pt| {
+                let step = match pt {
+                    CollectPoint::AfterDfsNode(0) if requeue_first => WalkStep::Requeue,
+                    CollectPoint::AfterDfsNode(n) if n == first_ring_node => {
+                        WalkStep::Hop
+                    }
+                    CollectPoint::BeforeValidate(0 | 1) => WalkStep::Hop,
+                    _ => return,
+                };
+                step_tx.send(step).unwrap();
+                ack_rx.recv().unwrap();
             },
             collect,
         );
@@ -1237,7 +1264,65 @@ mod test_hooks {
         assert!(peer.next.read_alive().is_some(), "peer's reachable lock was cleared");
         drop(peer);
         drop(live);
+        drop(lead);
         collect();
+    }
+
+    /// (tc-03) Deterministic pin for the drop barrier: a drop that leaves a box
+    /// holding `DFS_PIN` must stamp `touched`. Fails with "a reachable lock was
+    /// cleared" if the stamp is removed, or if the first-drop (`!DIRTY`) path
+    /// of `drop_strong_cyclic` stops checking `DFS_PIN`.
+    #[cfg(not(loom))]
+    #[test]
+    fn drop_barrier_stops_hand_over_hand_walk() {
+        walk_ring_during_collect(false);
+    }
+
+    /// (tc-18) The same walk over boxes that are `DIRTY` while pinned. Fails
+    /// with "a reachable lock was cleared" if the bare decrement of an
+    /// already-queued box stops checking `DFS_PIN`.
+    #[cfg(not(loom))]
+    #[test]
+    fn drop_barrier_stops_walk_over_requeued_boxes() {
+        walk_ring_during_collect(true);
+    }
+
+    /// (tc-19) A box created `ACYCLIC` carries no epoch, so every path that
+    /// clears the flag stamps `touched` with the current one.
+    #[cfg(not(loom))]
+    #[test]
+    fn clearing_acyclic_stamps_touched() {
+        type Slot = Gc<Option<Gc<RingNode>>>;
+        let _serial = serialize_hook_tests();
+        let touched = |g: &Slot| g.header().touched.load(Ordering::Relaxed);
+        let new = || {
+            let g: Slot = Gc::new(None);
+            assert!(Gc::is_acyclic(&g));
+            assert_eq!(touched(&g), 0);
+            g
+        };
+        let assert_stamped = |g: &Slot, path: &str| {
+            assert!(!Gc::is_acyclic(g), "{path} kept ACYCLIC");
+            assert_eq!(touched(g), current_epoch(), "{path} did not stamp touched");
+        };
+
+        let mut g = new();
+        assert!(Gc::get_mut(&mut g).is_some());
+        assert_stamped(&g, "get_mut");
+
+        let mut g = new();
+        unsafe { Gc::set_acyclic(&mut g, false) };
+        assert_stamped(&g, "set_acyclic");
+
+        let mut g = new();
+        drop(Gc::get_mut_acyclic(&mut g).expect("a sole handle is unique"));
+        assert_stamped(&g, "AcyclicGuard from get_mut_acyclic");
+
+        let mut g = new();
+        let shared = g.clone();
+        drop(Gc::make_mut_acyclic(&mut g));
+        assert!(!Gc::ptr_eq(&g, &shared));
+        assert_stamped(&g, "AcyclicGuard from make_mut_acyclic");
     }
 
     /// A strong count past 32 bits is cloned, dropped and compared in full. With
@@ -1720,24 +1805,18 @@ mod test_hooks {
         }
     }
 
-    /// (tc-03, tc-14) The walk of `drop_barrier_stops_hand_over_hand_walk` under
-    /// loom's weak-memory model, with the schedule fixed (no preemptions) and each
-    /// side kept from learning the other's state except through the `Gc` headers:
-    /// the cycle is linked through `GcOnceLock` (read with no lock), and the
-    /// collector's "go" and the walker's "done" each cross a `Relaxed` atomic and
-    /// a relay thread that turns it into a blocking wake-up (loom makes a thread
-    /// that spins on an atomic see fresh values). The walker's read of
-    /// `COLLECT_EPOCH` in `drop_strong_cyclic` may then return the previous epoch,
-    /// and the collector's loads of `counts` and `touched` may return stale
-    /// values, unless the orderings on `counts` rule that out. Fails with "a
-    /// reachable cell was cleared" if the `drop_strong_cyclic` CAS is weakened to
-    /// `Release`, if the `touched` stamp is removed, if `pin_for_dfs` stops
-    /// releasing, or if either the `in_drop` release or the validation load of
-    /// `counts` is weakened to `Relaxed`.
-    /// Run with `RUSTFLAGS="--cfg loom" cargo test --release --lib`.
+    /// The walk of `walk_ring_during_collect` under loom's weak-memory model, with
+    /// the schedule fixed (no preemptions) and each side kept from learning the
+    /// other's state except through the `Gc` headers: the cycle is linked
+    /// through `GcOnceLock` (read with no lock), and the collector's "go" and the
+    /// walker's "done" each cross a `Relaxed` atomic and a relay thread that
+    /// turns it into a blocking wake-up (loom makes a thread that spins on an
+    /// atomic see fresh values). The walker's read of `COLLECT_EPOCH` in
+    /// `drop_strong_cyclic` may then return the previous epoch, and the
+    /// collector's loads of `counts` and `touched` may return stale values,
+    /// unless the orderings on `counts` rule that out.
     #[cfg(loom)]
-    #[test]
-    fn loom_drop_barrier_hand_over_hand_walk() {
+    fn loom_walk_ring_during_collect(requeue_first: bool) {
         use loom::{
             sync::{
                 Arc, Notify,
@@ -1751,11 +1830,17 @@ mod test_hooks {
         const DONE: usize = usize::MAX;
         let mut builder = loom::model::Builder::new();
         builder.preemption_bound = Some(0);
-        builder.check(|| {
+        builder.check(move || {
             let a = Gc::new(OnceNode { next: GcOnceLock::new() });
             let b = Gc::new(OnceNode { next: GcOnceLock::new() });
             assert!(a.next.set(b.clone()).is_ok());
             assert!(b.next.set(a.clone()).is_ok());
+            let lead = requeue_first.then(|| {
+                let lead = Gc::new(OnceNode { next: GcOnceLock::new() });
+                drop(lead.clone());
+                lead
+            });
+            let first_ring_node = usize::from(requeue_first);
             drop(b);
 
             let go = Arc::new(AtomicUsize::new(0));
@@ -1814,10 +1899,15 @@ mod test_hooks {
                             continue;
                         }
                         last = c;
-                        let next =
-                            cur.next.get().expect("a reachable cell was cleared").clone();
-                        drop(cur);
-                        cur = next;
+                        let peer = cur.next.get().expect("a reachable cell was cleared");
+                        if requeue_first && c == 1 {
+                            drop(cur.clone());
+                            drop(peer.clone());
+                        } else {
+                            let next = peer.clone();
+                            drop(cur);
+                            cur = next;
+                        }
                         ack.store(c, Relaxed);
                     }
                     cur
@@ -1829,20 +1919,22 @@ mod test_hooks {
                 {
                     let (go, done, wake_collector) =
                         (go.clone(), done.clone(), wake_collector.clone());
-                    move |pt| match pt {
-                        CollectPoint::AfterDfsNode(0)
-                        | CollectPoint::BeforeValidate(0)
-                        | CollectPoint::BeforeValidate(1) => {
-                            released += 1;
-                            go.store(released, Relaxed);
-                            loop {
-                                wake_collector.wait();
-                                if done.load(Acquire) >= released {
-                                    break;
-                                }
+                    move |pt| {
+                        let step = match pt {
+                            CollectPoint::AfterDfsNode(n) => n <= first_ring_node,
+                            CollectPoint::BeforeValidate(n) => n <= 1,
+                        };
+                        if !step {
+                            return;
+                        }
+                        released += 1;
+                        go.store(released, Relaxed);
+                        loop {
+                            wake_collector.wait();
+                            if done.load(Acquire) >= released {
+                                break;
                             }
                         }
-                        _ => {}
                     }
                 },
                 collect,
@@ -1855,8 +1947,31 @@ mod test_hooks {
             assert!(peer.next.get().is_some(), "peer's reachable cell was cleared");
             drop(peer);
             drop(live);
+            drop(lead);
             collect();
         });
+    }
+
+    /// (tc-03, tc-14) Fails with "a reachable cell was cleared" if the
+    /// `DFS_PIN` CAS of `drop_strong_cyclic` is weakened to `Release`, if the
+    /// `touched` stamp is removed, if `pin_for_dfs` stops releasing, if either
+    /// the `in_drop` release or the validation load of `counts` is weakened to
+    /// `Relaxed`, or if the first-drop (`!DIRTY`) CAS of `drop_strong_cyclic`
+    /// stops checking `DFS_PIN` or is weakened to `Relaxed`.
+    /// Run with `RUSTFLAGS="--cfg loom" cargo test --release --lib`.
+    #[cfg(loom)]
+    #[test]
+    fn loom_drop_barrier_hand_over_hand_walk() {
+        loom_walk_ring_during_collect(false);
+    }
+
+    /// (tc-18) The same walk over boxes that are `DIRTY` while pinned. Fails
+    /// with "a reachable cell was cleared" if the bare decrement of an
+    /// already-queued box stops checking `DFS_PIN` or is weakened to `Relaxed`.
+    #[cfg(loom)]
+    #[test]
+    fn loom_drop_barrier_walk_over_requeued_boxes() {
+        loom_walk_ring_during_collect(true);
     }
 
     /// (tc-14) Cross-thread pass-the-baton variant of the drop-barrier Loom model:
